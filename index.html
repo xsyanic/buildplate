@@ -16,24 +16,20 @@ button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7
 .slot canvas{width:34px;height:34px;image-rendering:pixelated}
 #msg{position:fixed;top:56px;left:0;right:0;text-align:center;color:#fff;font:12px system-ui;text-shadow:1px 1px #000;z-index:6;pointer-events:none;padding:0 12px}
 #mk{position:fixed;z-index:9;left:50%;top:50%;transform:translate(-50%,-50%);background:#2b2b2b;color:#fff;border:3px solid #111;padding:12px;width:min(92vw,340px);display:none;font:13px system-ui;text-align:center}
-#mk img{max-width:200px;max-height:200px;background:#555;margin:8px auto;display:block;min-height:60px}
-#mk a{color:#8fd}
 </style></head><body>
 <div id="top" class="bar"><button id="mode">Mode: Place</button><button id="ar">AR Camera</button><button id="mkb">Marker</button><button id="clr">Reset</button></div>
 <div id="msg">Drag to orbit · pinch/scroll to zoom · tap to build</div>
 <div id="hot" class="bar"></div>
-<div id="mk"><b>Marker</b>
-<img id="mkimg" alt="Hiro (default)">
-<div style="margin:6px 0"><button id="pick">Choose image…</button> <button id="hiro">Use Hiro</button><input id="up" type="file" accept="image/*" hidden></div>
+<div id="mk"><b>Marker tracking</b>
 <div>Plate size <input id="sz" type="range" min="0.4" max="3" step="0.1" value="1"></div>
 <div>Smoothing <input id="sm" type="range" min="0" max="1" step="0.05" value="0.6"></div>
-<div style="margin:8px 0;opacity:.85">The camera tracks the inner white square inside a black frame. For a custom target, pick its full print or center image to prepare a printable marker. Print it flat, matte, evenly lit, with a thick black frame. <a id="dl" download="marker.png" style="display:none">Save marker image</a></div>
+<div style="margin:8px 0;opacity:.85">Tracking uses the four corners of the inner white square. Print the marker flat with a thick black frame, and keep it evenly lit.</div>
 <button id="mkc">Done</button></div>
 
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 <script type="module">
 import * as THREE from 'three';
-import {planePose} from './hiro-pose.js';
+import {planePose} from './hiro/hiro-pose.js';
 const $=id=>document.getElementById(id),msg=t=>{$('msg').textContent=t};
 
 // ---- Textures (sources tried in order; add alternatives here) ----
@@ -136,14 +132,58 @@ function setMode(r){removeMode=r;$('mode').textContent='Mode: '+(r?'Remove':'Pla
 $('mode').onclick=()=>setMode(!removeMode);$('clr').onclick=starter;
 
 // ---- Native camera and inner-box marker tracking ----
-const DETECT=720,GRACE=250;
+const DETECT=720,GRACE=2000,MOVING_GRACE=500,QUAD_RESET=350;
 let arOn=false,k=1,AR=null,needR=false,smooth=.6;
 const setScale=()=>holder.scale.setScalar(k/16);
 const ARcam=new THREE.PerspectiveCamera(),SM=new THREE.Group(),root=new THREE.Group();
 SM.add(holder);SM.visible=false;root.matrixAutoUpdate=false;
 // One Euro filter on the marker pose: very steady when still, almost lag-free when moving.
 const F={p:new THREE.Vector3(),q:new THREE.Quaternion(),dp:0,dq:0,has:false,t:0,seen:0},tp=new THREE.Vector3(),tq=new THREE.Quaternion(),ts=new THREE.Vector3();
+const newCornerFilter=()=>({initialized:false,raw:0,value:0,derivative:0,time:0});
+let lastQuad=null,cornerFilters=Array.from({length:4},()=>[newCornerFilter(),newCornerFilter()]);
+let lostAt=null,lossGrace=GRACE;
 const al=(c,dt)=>{const r=6.2832*c*dt;return r/(r+1)},lp=(a,x,y)=>y+a*(x-y);
+function resetQuadTracking(){
+ lastQuad=null;cornerFilters=Array.from({length:4},()=>[newCornerFilter(),newCornerFilter()])}
+function resetLossTimer(){lostAt=null;lossGrace=GRACE}
+function graceForMotion(){
+ const relativeSpeed=F.dp/Math.max(F.p.length(),.1);
+ return relativeSpeed<.12&&F.dq<.3?GRACE:MOVING_GRACE}
+function alignQuad(quad,reference){
+ if(!reference)return quad;
+ let best=null,bestCost=Infinity;
+ for(const direction of[1,-1])for(let offset=0;offset<4;offset++){
+  const candidate=Array.from({length:4},(_,i)=>quad[(offset+direction*i+8)%4]);
+  const cost=candidate.reduce((sum,p,i)=>sum+(p.x-reference[i].x)**2+(p.y-reference[i].y)**2,0);
+  if(cost<bestCost){bestCost=cost;best=candidate}}
+ return best}
+function quadStats(quad){
+ const center=quad.reduce((p,q)=>({x:p.x+q.x/4,y:p.y+q.y/4}),{x:0,y:0});
+ const size=quad.reduce((sum,p,i)=>sum+Math.hypot(p.x-quad[(i+1)%4].x,p.y-quad[(i+1)%4].y),0)/4;
+ return{center,size}}
+function validQuad(quad,width,height){
+ if(!Array.isArray(quad)||quad.length!==4||quad.some(p=>
+  !Number.isFinite(p?.x)||!Number.isFinite(p?.y)||p.x<0||p.x>=width||p.y<0||p.y>=height))return false;
+ let sign=0,area=0;
+ for(let i=0;i<4;i++){
+  const a=quad[i],b=quad[(i+1)%4],c=quad[(i+2)%4];
+  const cross=(b.x-a.x)*(c.y-b.y)-(b.y-a.y)*(c.x-b.x);
+  if(Math.abs(cross)<1)return false;
+  if(sign&&Math.sign(cross)!==sign)return false;
+  sign=Math.sign(cross);area+=a.x*b.y-b.x*a.y}
+ return Math.abs(area)/2>=16}
+function implausibleQuad(quad,reference){
+ if(!reference)return false;
+ const a=quadStats(reference),b=quadStats(quad),scale=b.size/a.size;
+ return !Number.isFinite(scale)||scale<.45||scale>2.2||
+  Math.hypot(b.center.x-a.center.x,b.center.y-a.center.y)>Math.max(a.size*1.5,20)}
+function filterCorner(filter,value,now){
+ if(!filter.initialized){filter.initialized=true;filter.raw=filter.value=value;filter.time=now;return value}
+ const dt=Math.max(.001,(now-filter.time)/1000),derivative=(value-filter.raw)/dt;
+ filter.derivative+=al(1,dt)*(derivative-filter.derivative);
+ filter.value+=al(1.25+.018*Math.abs(filter.derivative),dt)*(value-filter.value);
+ filter.raw=value;filter.time=now;
+ return filter.value}
 function feed(now){root.matrix.decompose(tp,tq,ts);
  if(!F.has){F.p.copy(tp);F.q.copy(tq);F.dp=F.dq=0;F.has=true;F.t=now;return}
  const dt=Math.max(.001,(now-F.t)/1000),minC=3-2.7*smooth;F.t=now;
@@ -169,14 +209,29 @@ function setARProjection(pose,width,height){
 function applyDetection(result){
  if(!AR)return;
  AR.busy=false;
- const now=performance.now(),pose=result.quad&&planePose(result.quad,result.width,result.height);
- if(pose){
-  setARProjection(pose,result.width,result.height);
-  root.matrix.copy(markerMatrix(pose));
-  feed(now);SM.position.copy(F.p);SM.quaternion.copy(F.q);SM.scale.copy(ts);
-  if(!SM.visible)msg('Marker found');
-  SM.visible=true;F.seen=now;needR=true;return}
- if(SM.visible&&now-F.seen>GRACE){SM.visible=false;F.has=false;needR=true;msg('Marker lost. Point the camera at your marker.')}}
+ const now=performance.now();
+ if(result.quad&&validQuad(result.quad,result.width,result.height)){
+  if(lastQuad&&now-F.seen>QUAD_RESET)resetQuadTracking();
+  const quad=alignQuad(result.quad,lastQuad);
+  if(!implausibleQuad(quad,lastQuad)&&planePose(quad,result.width,result.height)){
+   const filtered=quad.map((p,i)=>({x:filterCorner(cornerFilters[i][0],p.x,now),
+    y:filterCorner(cornerFilters[i][1],p.y,now)}));
+   const pose=planePose(filtered,result.width,result.height);
+   if(pose){
+    lastQuad=quad.map(p=>({x:p.x,y:p.y}));
+    setARProjection(pose,result.width,result.height);
+    root.matrix.copy(markerMatrix(pose));
+    feed(now);SM.position.copy(F.p);SM.quaternion.copy(F.q);SM.scale.copy(ts);
+    if(!SM.visible)msg('Marker found');
+    SM.visible=true;F.seen=now;resetLossTimer();needR=true;return}
+  }
+ }
+ if(SM.visible){
+  if(lostAt===null){lostAt=now;lossGrace=graceForMotion()}
+  if(now-lostAt>lossGrace){
+   SM.visible=false;F.has=false;resetQuadTracking();resetLossTimer();
+   needR=true;msg('Marker lost. Point the camera at your marker.')}}
+}
 function detect(now){
  if(!AR||AR.busy||AR.video.readyState<2)return;
  try{
@@ -199,29 +254,6 @@ function arLayout(){if(!AR)return;const v=AR.video;if(!v.videoWidth)return;const
  let w=W,h=W/a;if(h<Hh){h=Hh;w=Hh*a}const ml=-(w-W)/2,mt=-(h-Hh)/2;
  for(const e of[v,R.domElement]){e.style.width=w+'px';e.style.height=h+'px';e.style.marginLeft=ml+'px';e.style.marginTop=mt+'px'}
  R.setSize(w,h,false)}
-// ---- Marker image -> printable nested-box target ----
-function analyze(im){const sc=Math.min(1,1024/Math.max(im.width,im.height)),w=Math.round(im.width*sc),h=Math.round(im.height*sc),c=document.createElement('canvas');c.width=w;c.height=h;
- const g=c.getContext('2d',{willReadFrequently:true});g.fillStyle='#fff';g.fillRect(0,0,w,h);g.drawImage(im,0,0,w,h);const d=g.getImageData(0,0,w,h).data;
- const dk=(x,y)=>{const i=(y*w+x)*4;return d[i]*.299+d[i+1]*.587+d[i+2]*.114<90};
- const rr=[],cc=[];for(let y=0;y<h;y++){let n=0;for(let x=0;x<w;x++)n+=dk(x,y);rr.push(n/w)}for(let x=0;x<w;x++){let n=0;for(let y=0;y<h;y++)n+=dk(x,y);cc.push(n/h)}
- const f=(a,r)=>{let i=0;while(i<a.length&&a[i]<.35)i++;let j=a.length-1;while(j>=0&&a[j]<.35)j--;return[i,j]},[y0,y1]=f(rr),[x0,x1]=f(cc),bw=x1-x0+1,bh=y1-y0+1;
- let ok=bw>40&&bh>40;
- if(ok){const band=(xa,ya,xb,yb)=>{let n=0,t=0;for(let y=ya;y<yb;y++)for(let x=xa;x<xb;x++){t++;n+=dk(x,y)}return n/t},bt=Math.round(bw*.15),bv=Math.round(bh*.15);
-  ok=[band(x0,y0,x1,y0+bv),band(x0,y1-bv,x1,y1),band(x0,y0,x0+bt,y1),band(x1-bt,y0,x1,y1)].every(v=>v>.85)}
- const sq=(sx,sy,sw,sh,n)=>{const o=document.createElement('canvas');o.width=o.height=n;const q=o.getContext('2d');q.fillStyle='#fff';q.fillRect(0,0,n,n);q.drawImage(c,sx,sy,sw,sh,0,0,n,n);return o};
- if(ok){const full=document.createElement('canvas');full.width=bw;full.height=bh;full.getContext('2d').drawImage(c,x0,y0,bw,bh,0,0,bw,bh);
-  return{inner:sq(x0+bw*.25,y0+bh*.25,bw*.5,bh*.5,128),full}}
- const m=Math.min(w,h),inner=sq((w-m)/2,(h-m)/2,m,m,128),full=document.createElement('canvas');full.width=full.height=960;const q=full.getContext('2d');
- q.fillStyle='#fff';q.fillRect(0,0,960,960);q.fillStyle='#000';q.fillRect(80,80,800,800);q.drawImage(inner,280,280,400,400);return{inner,full}}
-$('pick').onclick=()=>$('up').click();
-$('up').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image(),src=URL.createObjectURL(f);
- im.onerror=()=>{URL.revokeObjectURL(src);msg('Could not read that image.')};
- im.onload=()=>{try{const{full}=analyze(im),url=full.toDataURL('image/png');$('mkimg').src=url;
-   const d=$('dl');d.href=url;d.style.display='inline';msg('Printable marker ready. Tracking uses its inner white square.')}
-  catch(err){msg('Could not prepare marker: '+(err.message||err))}
-  URL.revokeObjectURL(src)};
- im.src=src;e.target.value=''};
-$('hiro').onclick=()=>{$('mkimg').removeAttribute('src');$('dl').style.display='none';msg('Using the default marker shape.')};
 $('sz').oninput=e=>{k=+e.target.value;setScale()};$('sm').oninput=e=>{smooth=+e.target.value};
 $('mkb').onclick=()=>$('mk').style.display='block';$('mkc').onclick=()=>$('mk').style.display='none';
 async function startAR(){
@@ -241,7 +273,7 @@ async function startAR(){
   const sample=document.createElement('canvas');sample.width=width;sample.height=height;
   const sampleContext=sample.getContext('2d',{willReadFrequently:true});
   if(!sampleContext)throw new Error('Could not create the marker detection canvas');
-  worker=new Worker(new URL('./hiro-detector-worker.js',import.meta.url));
+  worker=new Worker(new URL('./hiro/hiro-detector-worker.js',import.meta.url));
   AR={video,stream,worker,width,height,sampleContext,busy:false,por:innerHeight>innerWidth,rv:0,rvType:null,ct:-1};
   worker.onmessage=event=>applyDetection(event.data);
   worker.onerror=event=>{
@@ -252,7 +284,7 @@ async function startAR(){
    msg('Marker detector returned an unreadable result.');stopAR()};
   S.add(SM);S.remove(plate);holder.add(plate);
   plate.position.set(0,1,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);setScale();
-  F.has=false;SM.visible=false;arOn=true;arLayout();cursor.visible=false;
+  F.has=false;resetQuadTracking();resetLossTimer();SM.visible=false;arOn=true;arLayout();cursor.visible=false;
   armFrame();$('ar').classList.add('on');msg('Point the camera at the inner white square');
  }catch(err){
   if(AR)stopAR();
@@ -267,7 +299,7 @@ function stopAR(){arOn=false;
   AR.worker.terminate();AR.stream.getTracks().forEach(track=>track.stop());
   AR.video.pause();AR.video.srcObject=null;AR.video.remove()}
  AR=null;S.remove(root);S.remove(SM);SM.visible=false;S.add(plate);plate.position.set(0,0,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);
- F.has=false;
+ F.has=false;resetQuadTracking();resetLossTimer();
  for(const p of['width','height','marginLeft','marginTop'])R.domElement.style[p]='';
  $('ar').classList.remove('on');resize();upd()}
 $('ar').onclick=()=>arOn?stopAR():startAR();

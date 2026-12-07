@@ -28,7 +28,7 @@ button:disabled{opacity:.55}
 </div>
 <canvas id="sample" hidden></canvas>
 <script type="module">
-import {planePose} from './hiro-pose.js';
+import {planePose} from '../hiro/hiro-pose.js';
 const video=document.getElementById('video');
 const overlay=document.getElementById('overlay');
 const draw=overlay.getContext('2d');
@@ -251,7 +251,7 @@ async function start(){
   document.getElementById('start').disabled=true;
   setStatus('Requesting camera…');
   try{
-    worker=new Worker(new URL('./hiro-detector-worker.js',location.href));
+    worker=new Worker(new URL('../hiro/hiro-detector-worker.js',location.href));
     worker.onmessage=event=>handleResult(event.data);
     worker.onerror=event=>{
       workerBusy=false;
