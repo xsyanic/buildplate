@@ -24,7 +24,7 @@ button:disabled{opacity:.55}
 <div id="panel">
   <div id="controls"><button id="start">Start camera</button><button id="stop" disabled>Stop</button></div>
   <div id="status">Detector looks for a white square enclosed by a black border.</div>
-  <div id="help">A–D mark the inner white box corners. The cube is projected onto the detected plane, with its bottom resting on that plane.</div>
+  <div id="help">A–D mark detected corners. Close-up experiment: when clipping leaves two or three corners visible, the missing corners are inferred from the last complete frame and shown orange.</div>
 </div>
 <canvas id="sample" hidden></canvas>
 <script type="module">
@@ -39,7 +39,7 @@ const workerResolution=Math.min(navigator.hardwareConcurrency||4,8)>=8?720:560;
 let stream=null,worker=null,raf=0,videoFrameId=0,workerBusy=false;
 let detectorWidth=0,detectorHeight=0,lastSubmit=0,lastFoundAt=0;
 let lastStatusAt=0,resultCount=0,resultWindowStart=0,detectorFps=0;
-let smoothedQuad=null,pointFilters=null,targetWidth=0,targetHeight=0,cube=null;
+let smoothedQuad=null,pointFilters=null,targetWidth=0,targetHeight=0,cube=null,inferredIndices=[];
 
 function setStatus(text){
   if(status.textContent!==text)status.textContent=text;
@@ -79,7 +79,7 @@ function newFilter(){
 
 function resetFilter(){
   pointFilters=Array.from({length:4},()=>[newFilter(),newFilter()]);
-  smoothedQuad=null;cube=null;
+  smoothedQuad=null;cube=null;inferredIndices=[];
 }
 
 function filterValue(filter,value,time){
@@ -111,6 +111,31 @@ function alignCornerOrder(quad,reference){
     }
   }
   return best;
+}
+
+function inferQuadFromVisible(reference,observed,indices){
+  if(indices.length<2)return null;
+  const centers=indices.reduce((sum,i)=>({
+    oldX:sum.oldX+reference[i].x/indices.length,
+    oldY:sum.oldY+reference[i].y/indices.length,
+    newX:sum.newX+observed[i].x/indices.length,
+    newY:sum.newY+observed[i].y/indices.length
+  }),{oldX:0,oldY:0,newX:0,newY:0});
+  let dot=0,cross=0,denominator=0;
+  for(const i of indices){
+    const oldX=reference[i].x-centers.oldX,oldY=reference[i].y-centers.oldY;
+    const newX=observed[i].x-centers.newX,newY=observed[i].y-centers.newY;
+    dot+=oldX*newX+oldY*newY;
+    cross+=oldX*newY-oldY*newX;
+    denominator+=oldX*oldX+oldY*oldY;
+  }
+  const magnitude=Math.hypot(dot,cross);
+  if(denominator<1||magnitude<1)return null;
+  const scale=magnitude/denominator,cos=dot/magnitude,sin=cross/magnitude;
+  return reference.map(point=>{
+    const x=(point.x-centers.oldX)*scale,y=(point.y-centers.oldY)*scale;
+    return{x:centers.newX+x*cos-y*sin,y:centers.newY+x*sin+y*cos};
+  });
 }
 
 function projectCube(quad,width,height){
@@ -146,7 +171,7 @@ function projectCube(quad,width,height){
   })).sort((a,b)=>b.depth-a.depth);
 }
 
-function handleResult({quad,width,height,time,duration}){
+function handleResult({quad,clipped,width,height,time,duration}){
   workerBusy=false;
   const now=performance.now();
   resultCount++;
@@ -159,17 +184,29 @@ function handleResult({quad,width,height,time,duration}){
   if(quad){
     if(!smoothedQuad||now-lastFoundAt>350)resetFilter();
     const ordered=alignCornerOrder(quad,smoothedQuad);
-    smoothedQuad=ordered.map((point,i)=>({
-      x:filterValue(pointFilters[i][0],point.x,time),
-      y:filterValue(pointFilters[i][1],point.y,time)
-    }));
-    targetWidth=width;targetHeight=height;lastFoundAt=now;
-    cube=projectCube(smoothedQuad,width,height);
+    let target=ordered;
+    let inferred=[];
+    if(clipped){
+      inferred=ordered.map((point,i)=>({point,i})).filter(({point})=>
+        point.x<=2||point.x>=width-3||point.y<=2||point.y>=height-3).map(({i})=>i);
+      const visible=ordered.map((point,i)=>({point,i})).filter(({point})=>
+        point.x>2&&point.x<width-3&&point.y>2&&point.y<height-3).map(({i})=>i);
+      target=smoothedQuad&&visible.length>=2&&visible.length<=3
+        ?inferQuadFromVisible(smoothedQuad,ordered,visible):null;
+    }
+    if(target){
+      smoothedQuad=target.map((point,i)=>({
+        x:filterValue(pointFilters[i][0],point.x,time),
+        y:filterValue(pointFilters[i][1],point.y,time)
+      }));
+      targetWidth=width;targetHeight=height;lastFoundAt=now;
+      inferredIndices=inferred;cube=projectCube(smoothedQuad,width,height);
+    }
   }
   if(now-lastStatusAt>500){
     lastStatusAt=now;
     setStatus(smoothedQuad&&now-lastFoundAt<350
-      ? `${cube?'Tracking plane + cube':'Tracking corners'} · ${detectorFps} detector fps · ${width}×${height} · ${duration} ms`
+      ? `${inferredIndices.length?`Close-up experiment · inferred ${inferredIndices.length} corners`:cube?'Tracking plane + cube':'Tracking corners'} · ${detectorFps} detector fps · ${width}×${height} · ${duration} ms`
       : `Searching · ${detectorFps} detector fps · ${width}×${height}`);
   }
 }
@@ -184,6 +221,7 @@ function submitFrame(time){
     pixels:pixels.buffer,
     width:detectorWidth,
     height:detectorHeight,
+    allowClipped:true,
     time
   },[pixels.buffer]);
 }
@@ -233,7 +271,7 @@ function drawQuad(now){
   draw.textAlign='center';draw.textBaseline='middle';
   points.forEach((point,i)=>{
     draw.beginPath();draw.arc(point.x,point.y,radius,0,Math.PI*2);
-    draw.fillStyle=colors[i];draw.fill();
+    draw.fillStyle=inferredIndices.includes(i)?'#ff7a00':colors[i];draw.fill();
     draw.lineWidth=Math.max(2,radius*.18);draw.strokeStyle='#111';draw.stroke();
     draw.fillStyle='#111';draw.fillText(labels[i],point.x,point.y);
   });

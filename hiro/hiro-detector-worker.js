@@ -91,9 +91,9 @@ function quadFromHull(hull){
   return bestQuad.slice(first).concat(bestQuad.slice(0,first));
 }
 
-function findInnerWhiteBox(width,height,threshold){
+function findInnerWhiteBox(width,height,threshold,allowClipped=false){
   visited.fill(0);
-  let best=null;
+  let best=null,bestClipped=null;
   const minArea=Math.max(80,gray.length*.001);
 
   for(let start=0;start<gray.length;start++){
@@ -134,24 +134,29 @@ function findInnerWhiteBox(width,height,threshold){
     }
     const boxWidth=maxX-minX+1,boxHeight=maxY-minY+1;
     const aspect=boxWidth/boxHeight,fill=count/(boxWidth*boxHeight);
-    if(touchesEdge||count<minArea||boxWidth<12||boxHeight<12||
+    if((touchesEdge&&!allowClipped)||count<minArea||boxWidth<12||boxHeight<12||
        aspect<.45||aspect>2.2||fill<.35)continue;
-    if(!best||count>best.count){
+    const current=touchesEdge?bestClipped:best;
+    if(!current||count>current.count){
       const quad=quadFromHull(convexHull(boundary,width));
-      if(quad)best={count,quad};
+      if(quad){
+        const detection={count,quad,clipped:touchesEdge};
+        if(touchesEdge)bestClipped=detection;
+        else best=detection;
+      }
     }
   }
-  return best?.quad||null;
+  return best||(allowClipped?bestClipped:null);
 }
 
 self.onmessage=event=>{
-  const {pixels,width,height,time}=event.data;
+  const {pixels,width,height,time,allowClipped=false}=event.data;
   const start=performance.now();
   resizeBuffers(width*height);
   const threshold=otsuThreshold(new Uint8ClampedArray(pixels));
-  const quad=findInnerWhiteBox(width,height,threshold);
+  const detection=findInnerWhiteBox(width,height,threshold,allowClipped);
   self.postMessage({
-    quad,width,height,time,threshold,
+    quad:detection?.quad||null,clipped:!!detection?.clipped,width,height,time,threshold,
     duration:Math.round(performance.now()-start)
   });
 };
