@@ -6,7 +6,7 @@
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif;background:linear-gradient(#78b4ff,#cfe8ff 60%,#8fbf6a) center/cover;touch-action:none}
 #gl{position:fixed;left:0;top:0;display:block;z-index:2}
-#arjs-video{position:fixed!important;left:0;top:0;z-index:1!important;pointer-events:none;max-width:none}
+#camera-video{position:fixed!important;left:0;top:0;z-index:1!important;pointer-events:none;max-width:none}
 .bar{position:fixed;left:0;right:0;display:flex;gap:6px;justify-content:center;padding:8px;z-index:5}
 #top{top:0}
 #hot{bottom:0;padding-bottom:max(10px,env(safe-area-inset-bottom));overflow-x:auto;justify-content:safe center}
@@ -27,13 +27,13 @@ button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7
 <div style="margin:6px 0"><button id="pick">Choose image…</button> <button id="hiro">Use Hiro</button><input id="up" type="file" accept="image/*" hidden></div>
 <div>Plate size <input id="sz" type="range" min="0.4" max="3" step="0.1" value="1"></div>
 <div>Smoothing <input id="sm" type="range" min="0" max="1" step="0.05" value="0.6"></div>
-<div style="margin:8px 0;opacity:.85">Default is the Hiro marker. For a custom one, pick your full printed marker (black border + your image; the border is detected automatically) or just the center picture and a printable marker is built for you. Print it flat, matte, evenly lit, with a thick black border. <a id="dl" download="marker.png" style="display:none">Save marker image</a></div>
+<div style="margin:8px 0;opacity:.85">The camera tracks the inner white square inside a black frame. For a custom target, pick its full print or center image to prepare a printable marker. Print it flat, matte, evenly lit, with a thick black frame. <a id="dl" download="marker.png" style="display:none">Save marker image</a></div>
 <button id="mkc">Done</button></div>
 
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 <script type="module">
 import * as THREE from 'three';
-window.THREE=Object.assign({},THREE); // AR.js (UMD) expects a global THREE
+import {planePose} from './hiro-pose.js';
 const $=id=>document.getElementById(id),msg=t=>{$('msg').textContent=t};
 
 // ---- Textures (sources tried in order; add alternatives here) ----
@@ -135,17 +135,12 @@ icons();
 function setMode(r){removeMode=r;$('mode').textContent='Mode: '+(r?'Remove':'Place')}
 $('mode').onclick=()=>setMode(!removeMode);$('clr').onclick=starter;
 
-// ---- AR.js marker tracking ----
-const V='3.4.5',LIBS=[`https://cdn.jsdelivr.net/npm/@ar-js-org/ar.js@${V}/three.js/build/ar-threex.js`,`https://unpkg.com/@ar-js-org/ar.js@${V}/three.js/build/ar-threex.js`];
-const CAMS=[`https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@${V}/data/data/camera_para.dat`,'https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@master/data/data/camera_para.dat','https://raw.githubusercontent.com/AR-js-org/AR.js/master/data/data/camera_para.dat'];
-const HIRO=[`https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@${V}/data/data/patt.hiro`,'https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@master/data/data/patt.hiro','https://raw.githubusercontent.com/AR-js-org/AR.js/master/data/data/patt.hiro'];
-const CAP=960,GRACE=250; // detection canvas long side (px) / ms to hold the pose after a missed detection
-const cache={};
-async function firstOk(urls,k){if(cache[k])return cache[k];for(const u of urls){try{const r=await fetch(u);if(r.ok)return cache[k]=URL.createObjectURL(await r.blob())}catch(e){}}throw new Error('Could not download AR data')}
-function loadLib(){if(window.THREEx)return Promise.resolve();let i=0;return new Promise((res,rej)=>{(function n(){if(i>=LIBS.length)return rej(new Error('Could not load AR.js'));const t=document.createElement('script');t.src=LIBS[i++];t.onload=res;t.onerror=()=>{t.remove();n()};document.head.appendChild(t)})()})}
-let patt=null,arOn=false,k=1,AR=null,needR=false,smooth=.6;
+// ---- Native camera and inner-box marker tracking ----
+const DETECT=720,GRACE=250;
+let arOn=false,k=1,AR=null,needR=false,smooth=.6;
 const setScale=()=>holder.scale.setScalar(k/16);
-const ARcam=new THREE.PerspectiveCamera(),SM=new THREE.Group(),root=new THREE.Group();SM.add(holder);SM.visible=false;
+const ARcam=new THREE.PerspectiveCamera(),SM=new THREE.Group(),root=new THREE.Group();
+SM.add(holder);SM.visible=false;root.matrixAutoUpdate=false;
 // One Euro filter on the marker pose: very steady when still, almost lag-free when moving.
 const F={p:new THREE.Vector3(),q:new THREE.Quaternion(),dp:0,dq:0,has:false,t:0,seen:0},tp=new THREE.Vector3(),tq=new THREE.Quaternion(),ts=new THREE.Vector3();
 const al=(c,dt)=>{const r=6.2832*c*dt;return r/(r+1)},lp=(a,x,y)=>y+a*(x-y);
@@ -155,15 +150,56 @@ function feed(now){root.matrix.decompose(tp,tq,ts);
  F.dp=lp(al(1,dt),F.p.distanceTo(tp)/dt,F.dp);F.p.lerp(tp,al(minC+15*F.dp,dt));
  if(tq.dot(F.q)<0)tq.set(-tq.x,-tq.y,-tq.z,-tq.w);
  F.dq=lp(al(1,dt),2*Math.acos(Math.min(1,Math.abs(F.q.dot(tq))))/dt,F.dq);F.q.slerp(tq,al(minC+6*F.dq,dt))}
-function detect(){if(!AR)return;AR.ctx.update(AR.video);const now=performance.now();
- if(root.visible){feed(now);F.seen=now;SM.position.copy(F.p);SM.quaternion.copy(F.q);if(!SM.visible){SM.visible=true;msg('Marker found')}needR=true}
- else if(SM.visible&&now-F.seen>GRACE){SM.visible=false;F.has=false;needR=true;msg('Marker lost. Point the camera at your marker.')}}
-function armFrame(){if(!AR||!AR.video.requestVideoFrameCallback)return;AR.rv=AR.video.requestVideoFrameCallback(()=>{detect();armFrame()})}
+function markerMatrix(pose){
+ const x=new THREE.Vector3(pose.r1[0],-pose.r1[1],-pose.r1[2]);
+ const z=new THREE.Vector3(pose.r2[0],-pose.r2[1],-pose.r2[2]);
+ const y=z.clone().cross(x).normalize();
+ const matrix=new THREE.Matrix4().makeBasis(x,y,z);
+ matrix.setPosition(pose.translation[0],-pose.translation[1],-pose.translation[2]);
+ return matrix}
+function setARProjection(pose,width,height){
+ const sx=AR.video.videoWidth/width,sy=AR.video.videoHeight/height;
+ const w=AR.video.videoWidth,h=AR.video.videoHeight,fx=pose.focal*sx,fy=pose.focal*sy;
+ const near=.01,far=200,cx=w/2,cy=h/2;
+ ARcam.projectionMatrix.set(2*fx/w,0,1-2*cx/w,0,
+  0,2*fy/h,2*cy/h-1,0,
+  0,0,-(far+near)/(far-near),-2*far*near/(far-near),
+  0,0,-1,0);
+ ARcam.projectionMatrixInverse.copy(ARcam.projectionMatrix).invert()}
+function applyDetection(result){
+ if(!AR)return;
+ AR.busy=false;
+ const now=performance.now(),pose=result.quad&&planePose(result.quad,result.width,result.height);
+ if(pose){
+  setARProjection(pose,result.width,result.height);
+  root.matrix.copy(markerMatrix(pose));
+  feed(now);SM.position.copy(F.p);SM.quaternion.copy(F.q);SM.scale.copy(ts);
+  if(!SM.visible)msg('Marker found');
+  SM.visible=true;F.seen=now;needR=true;return}
+ if(SM.visible&&now-F.seen>GRACE){SM.visible=false;F.has=false;needR=true;msg('Marker lost. Point the camera at your marker.')}}
+function detect(now){
+ if(!AR||AR.busy||AR.video.readyState<2)return;
+ try{
+  AR.sampleContext.drawImage(AR.video,0,0,AR.width,AR.height);
+  const pixels=AR.sampleContext.getImageData(0,0,AR.width,AR.height).data;
+  AR.busy=true;
+  AR.worker.postMessage({pixels:pixels.buffer,width:AR.width,height:AR.height,time:now},[pixels.buffer])
+ }catch(error){msg('Camera frame processing failed: '+(error.message||error));stopAR()}}
+function armFrame(){
+ if(!AR)return;
+ const{video}=AR;
+ if(video.requestVideoFrameCallback){
+  AR.rvType='video';AR.rv=video.requestVideoFrameCallback(now=>{detect(now);armFrame()})}
+ else{
+  AR.rvType='animation';AR.rv=requestAnimationFrame(now=>{
+   if(!AR)return;
+   if(video.currentTime!==AR.ct){AR.ct=video.currentTime;detect(now)}
+   armFrame()})}}
 function arLayout(){if(!AR)return;const v=AR.video;if(!v.videoWidth)return;const W=innerWidth,Hh=innerHeight,a=v.videoWidth/v.videoHeight;
  let w=W,h=W/a;if(h<Hh){h=Hh;w=Hh*a}const ml=-(w-W)/2,mt=-(h-Hh)/2;
  for(const e of[v,R.domElement]){e.style.width=w+'px';e.style.height=h+'px';e.style.marginLeft=ml+'px';e.style.marginTop=mt+'px'}
  R.setSize(w,h,false)}
-// ---- marker image -> AR.js .patt (4 rotations, BGR, 16x16) ----
+// ---- Marker image -> printable nested-box target ----
 function analyze(im){const sc=Math.min(1,1024/Math.max(im.width,im.height)),w=Math.round(im.width*sc),h=Math.round(im.height*sc),c=document.createElement('canvas');c.width=w;c.height=h;
  const g=c.getContext('2d',{willReadFrequently:true});g.fillStyle='#fff';g.fillRect(0,0,w,h);g.drawImage(im,0,0,w,h);const d=g.getImageData(0,0,w,h).data;
  const dk=(x,y)=>{const i=(y*w+x)*4;return d[i]*.299+d[i+1]*.587+d[i+2]*.114<90};
@@ -177,44 +213,61 @@ function analyze(im){const sc=Math.min(1,1024/Math.max(im.width,im.height)),w=Ma
   return{inner:sq(x0+bw*.25,y0+bh*.25,bw*.5,bh*.5,128),full}}
  const m=Math.min(w,h),inner=sq((w-m)/2,(h-m)/2,m,m,128),full=document.createElement('canvas');full.width=full.height=960;const q=full.getContext('2d');
  q.fillStyle='#fff';q.fillRect(0,0,960,960);q.fillStyle='#000';q.fillRect(80,80,800,800);q.drawImage(inner,280,280,400,400);return{inner,full}}
-function encodePatt(inner){const N=128,cv=document.createElement('canvas');cv.width=cv.height=N;const g=cv.getContext('2d',{willReadFrequently:true});g.imageSmoothingQuality='high';let s='';
- for(let o=0;o<4;o++){g.setTransform(1,0,0,1,0,0);g.fillStyle='#fff';g.fillRect(0,0,N,N);g.translate(N/2,N/2);g.rotate(-o*Math.PI/2);g.drawImage(inner,-N/2,-N/2,N,N);
-  const d=g.getImageData(0,0,N,N).data;if(o)s+='\n';
-  for(let ch=2;ch>=0;ch--)for(let y=0;y<16;y++){const row=[];for(let x=0;x<16;x++){let a=0;for(let j=0;j<8;j++)for(let i=0;i<8;i++)a+=d[((y*8+j)*N+x*8+i)*4+ch];row.push(String(Math.round(a/64)).padStart(3))}s+=row.join(' ')+'\n'}}
- return s}
 $('pick').onclick=()=>$('up').click();
-$('up').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image();im.onerror=()=>msg('Could not read that image.');
- im.onload=()=>{const{inner,full}=analyze(im);if(patt)URL.revokeObjectURL(patt);patt=URL.createObjectURL(new Blob([encodePatt(inner)],{type:'text/plain'}));
-  const url=full.toDataURL('image/png');$('mkimg').src=url;const d=$('dl');d.href=url;d.style.display='inline';msg('Marker set.');if(arOn){stopAR();startAR()}};
- im.src=URL.createObjectURL(f);e.target.value=''};
-$('hiro').onclick=()=>{patt=null;$('mkimg').removeAttribute('src');$('dl').style.display='none';msg('Using Hiro marker.');if(arOn){stopAR();startAR()}};
+$('up').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image(),src=URL.createObjectURL(f);
+ im.onerror=()=>{URL.revokeObjectURL(src);msg('Could not read that image.')};
+ im.onload=()=>{try{const{full}=analyze(im),url=full.toDataURL('image/png');$('mkimg').src=url;
+   const d=$('dl');d.href=url;d.style.display='inline';msg('Printable marker ready. Tracking uses its inner white square.')}
+  catch(err){msg('Could not prepare marker: '+(err.message||err))}
+  URL.revokeObjectURL(src)};
+ im.src=src;e.target.value=''};
+$('hiro').onclick=()=>{$('mkimg').removeAttribute('src');$('dl').style.display='none';msg('Using the default marker shape.')};
 $('sz').oninput=e=>{k=+e.target.value;setScale()};$('sm').oninput=e=>{smooth=+e.target.value};
 $('mkb').onclick=()=>$('mk').style.display='block';$('mkc').onclick=()=>$('mk').style.display='none';
 async function startAR(){
  $('ar').disabled=true;
+ let stream=null,video=null,worker=null;
  try{
-  msg('Loading AR engine…');await loadLib();
-  const camUrl=await firstOk(CAMS,'cam'),pattUrl=patt||await firstOk(HIRO,'hiro');
   msg('Starting camera…');
-  const por=innerHeight>innerWidth,src=new THREEx.ArToolkitSource({sourceType:'webcam',sourceWidth:por?720:1280,sourceHeight:por?1280:720,displayWidth:innerWidth,displayHeight:innerHeight});
-  await new Promise((res,rej)=>src.init(res,rej));
-  const v=src.domElement;v.muted=true;if(!v.isConnected)document.body.appendChild(v);try{await v.play()}catch(e){}
-  const tr=v.srcObject&&v.srcObject.getVideoTracks()[0];
-  if(tr){try{await tr.applyConstraints({frameRate:{ideal:60}})}catch(e){}try{await tr.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch(e){}}
-  const sc=CAP/Math.max(v.videoWidth,v.videoHeight),cw=Math.round(v.videoWidth*sc/2)*2,ch=Math.round(v.videoHeight*sc/2)*2;
-  const ctx=new THREEx.ArToolkitContext({cameraParametersUrl:camUrl,detectionMode:'mono',canvasWidth:cw,canvasHeight:ch,maxDetectionRate:120,patternRatio:.5,imageSmoothingEnabled:true});
-  await new Promise(r=>ctx.init(r));
-  try{ctx.arController.setThresholdMode(5)}catch(e){} // adaptive threshold: copes with uneven light
-  ARcam.projectionMatrix.copy(ctx.getProjectionMatrix());ARcam.projectionMatrixInverse.copy(ARcam.projectionMatrix).invert();
-  root.visible=false;S.add(root);S.add(SM);S.remove(plate);holder.add(plate);plate.position.set(0,0,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);setScale();
-  new THREEx.ArMarkerControls(ctx,root,{type:'pattern',patternUrl:pattUrl,minConfidence:.5});
-  AR={src,video:v,ctx,por,rv:0,ct:0};F.has=false;SM.visible=false;arOn=true;arLayout();cursor.visible=false;
-  armFrame();$('ar').classList.add('on');msg('Point the camera at your marker')
- }catch(err){msg('AR failed: '+(err&&(err.message||err.name)||err)+'. Needs https/localhost and camera access.');stopAR()}
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{
+   facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720},frameRate:{ideal:60}}});
+  video=document.createElement('video');video.id='camera-video';video.autoplay=true;video.muted=true;
+  video.playsInline=true;video.setAttribute('playsinline','');video.srcObject=stream;
+  document.body.appendChild(video);await video.play();
+  if(!video.videoWidth||!video.videoHeight)throw new Error('Camera returned no video frames');
+  const scale=Math.min(1,DETECT/Math.max(video.videoWidth,video.videoHeight));
+  const width=Math.max(2,Math.round(video.videoWidth*scale/2)*2);
+  const height=Math.max(2,Math.round(video.videoHeight*scale/2)*2);
+  const sample=document.createElement('canvas');sample.width=width;sample.height=height;
+  const sampleContext=sample.getContext('2d',{willReadFrequently:true});
+  if(!sampleContext)throw new Error('Could not create the marker detection canvas');
+  worker=new Worker(new URL('./hiro-detector-worker.js',import.meta.url));
+  AR={video,stream,worker,width,height,sampleContext,busy:false,por:innerHeight>innerWidth,rv:0,rvType:null,ct:-1};
+  worker.onmessage=event=>applyDetection(event.data);
+  worker.onerror=event=>{
+   if(AR?.worker!==worker)return;
+   msg('Marker detector failed: '+(event.message||'worker error'));stopAR()};
+  worker.onmessageerror=()=>{
+   if(AR?.worker!==worker)return;
+   msg('Marker detector returned an unreadable result.');stopAR()};
+  S.add(SM);S.remove(plate);holder.add(plate);
+  plate.position.set(0,1,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);setScale();
+  F.has=false;SM.visible=false;arOn=true;arLayout();cursor.visible=false;
+  armFrame();$('ar').classList.add('on');msg('Point the camera at the inner white square');
+ }catch(err){
+  if(AR)stopAR();
+  else{worker?.terminate();stream?.getTracks().forEach(track=>track.stop());video?.remove()}
+  msg('AR failed: '+(err&&(err.message||err.name)||err)+'. Camera access requires HTTPS or localhost.');
+ }
  $('ar').disabled=false}
 function stopAR(){arOn=false;
- if(AR){try{if(AR.rv)AR.video.cancelVideoFrameCallback(AR.rv)}catch(e){}try{AR.video.srcObject&&AR.video.srcObject.getTracks().forEach(t=>t.stop())}catch(e){}try{AR.ctx.arController.dispose()}catch(e){}AR.video.remove()}
+ if(AR){
+  if(AR.rvType==='video'&&AR.rv)AR.video.cancelVideoFrameCallback(AR.rv);
+  if(AR.rvType==='animation'&&AR.rv)cancelAnimationFrame(AR.rv);
+  AR.worker.terminate();AR.stream.getTracks().forEach(track=>track.stop());
+  AR.video.pause();AR.video.srcObject=null;AR.video.remove()}
  AR=null;S.remove(root);S.remove(SM);SM.visible=false;S.add(plate);plate.position.set(0,0,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);
+ F.has=false;
  for(const p of['width','height','marginLeft','marginTop'])R.domElement.style[p]='';
  $('ar').classList.remove('on');resize();upd()}
 $('ar').onclick=()=>arOn?stopAR():startAR();
@@ -246,7 +299,7 @@ function attach(cv){
 attach(R.domElement);
 function tick(){if(dirty){rebuild();dirty=false}}
 (function loop(){requestAnimationFrame(loop);
- if(arOn){if(!AR)return;const v=AR.video;if(!v.requestVideoFrameCallback&&v.currentTime!==AR.ct){AR.ct=v.currentTime;detect()}
+ if(arOn){if(!AR)return;
   const d=dirty;tick();if(needR||d){needR=false;R.render(S,ARcam)}return}
  tick();R.render(S,C)})();
 </script></body></html>

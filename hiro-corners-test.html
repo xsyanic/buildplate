@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hiro Corners Test</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111;color:#fff;font:14px system-ui,sans-serif}
+#video,#overlay{position:fixed;left:0;top:0}
+#video{z-index:1;max-width:none;object-fit:fill}
+#overlay{z-index:2;pointer-events:none}
+#panel{position:fixed;z-index:3;top:env(safe-area-inset-top,0px);left:0;right:0;padding:12px;display:grid;gap:8px;justify-items:center;text-align:center;text-shadow:0 1px 3px #000}
+#controls{display:flex;gap:8px;justify-content:center}
+button{font:600 14px system-ui;padding:9px 13px;border:2px solid #222;border-radius:5px;background:#ddd;color:#111}
+button:disabled{opacity:.55}
+#status{min-height:1.4em;font-weight:700}
+#help{max-width:36em;font-size:12px;background:#0009;padding:5px 8px;border-radius:4px}
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline></video>
+<canvas id="overlay"></canvas>
+<div id="panel">
+  <div id="controls"><button id="start">Start camera</button><button id="stop" disabled>Stop</button></div>
+  <div id="status">Detector looks for a white square enclosed by a black border.</div>
+  <div id="help">A–D mark the inner white box corners. The cube is projected onto the detected plane, with its bottom resting on that plane.</div>
+</div>
+<canvas id="sample" hidden></canvas>
+<script type="module">
+import {planePose} from './hiro-pose.js';
+const video=document.getElementById('video');
+const overlay=document.getElementById('overlay');
+const draw=overlay.getContext('2d');
+const sample=document.getElementById('sample');
+const sampleContext=sample.getContext('2d',{willReadFrequently:true});
+const status=document.getElementById('status');
+const workerResolution=Math.min(navigator.hardwareConcurrency||4,8)>=8?720:560;
+let stream=null,worker=null,raf=0,videoFrameId=0,workerBusy=false;
+let detectorWidth=0,detectorHeight=0,lastSubmit=0,lastFoundAt=0;
+let lastStatusAt=0,resultCount=0,resultWindowStart=0,detectorFps=0;
+let smoothedQuad=null,pointFilters=null,targetWidth=0,targetHeight=0,cube=null;
+
+function setStatus(text){
+  if(status.textContent!==text)status.textContent=text;
+}
+
+function layout(){
+  if(!video.videoWidth)return;
+  const viewWidth=innerWidth,viewHeight=innerHeight;
+  const aspect=video.videoWidth/video.videoHeight;
+  let width=viewWidth,height=width/aspect;
+  if(height<viewHeight){height=viewHeight;width=height*aspect}
+  const left=-(width-viewWidth)/2,top=-(height-viewHeight)/2;
+  for(const element of [video,overlay]){
+    element.style.width=`${width}px`;
+    element.style.height=`${height}px`;
+    element.style.marginLeft=`${left}px`;
+    element.style.marginTop=`${top}px`;
+  }
+  overlay.width=video.videoWidth;
+  overlay.height=video.videoHeight;
+  const scale=Math.min(workerResolution/Math.max(video.videoWidth,video.videoHeight),1);
+  detectorWidth=Math.max(1,Math.round(video.videoWidth*scale));
+  detectorHeight=Math.max(1,Math.round(video.videoHeight*scale));
+  sample.width=detectorWidth;
+  sample.height=detectorHeight;
+  resetFilter();
+}
+
+function alpha(cutoff,dt){
+  const tau=1/(2*Math.PI*cutoff);
+  return 1/(1+tau/dt);
+}
+
+function newFilter(){
+  return{initialized:false,raw:0,value:0,derivative:0,time:0};
+}
+
+function resetFilter(){
+  pointFilters=Array.from({length:4},()=>[newFilter(),newFilter()]);
+  smoothedQuad=null;cube=null;
+}
+
+function filterValue(filter,value,time){
+  if(!filter.initialized){
+    filter.initialized=true;
+    filter.raw=filter.value=value;
+    filter.time=time;
+    return value;
+  }
+  const dt=Math.max(.001,(time-filter.time)/1000);
+  const derivative=(value-filter.raw)/dt;
+  filter.derivative+=alpha(1,dt)*(derivative-filter.derivative);
+  const cutoff=1.25+.018*Math.abs(filter.derivative);
+  filter.value+=alpha(cutoff,dt)*(value-filter.value);
+  filter.raw=value;
+  filter.time=time;
+  return filter.value;
+}
+
+function alignCornerOrder(quad,reference){
+  if(!reference)return quad;
+  let best=null,bestCost=Infinity;
+  for(const direction of [1,-1]){
+    for(let offset=0;offset<4;offset++){
+      const candidate=Array.from({length:4},(_,i)=>quad[(offset+direction*i+8)%4]);
+      const cost=candidate.reduce((sum,p,i)=>
+        sum+(p.x-reference[i].x)**2+(p.y-reference[i].y)**2,0);
+      if(cost<bestCost){bestCost=cost;best=candidate}
+    }
+  }
+  return best;
+}
+
+function projectCube(quad,width,height){
+  const pose=planePose(quad,width,height);
+  if(!pose)return null;
+  const half=.16,cubeHeight=.34;
+  const local=[
+    [-half,0,-half],[half,0,-half],[half,0,half],[-half,0,half],
+    [-half,cubeHeight,-half],[half,cubeHeight,-half],
+    [half,cubeHeight,half],[-half,cubeHeight,half]
+  ];
+  const projected=local.map(([x,y,z])=>{
+    const point=[0,1,2].map(axis=>
+      pose.translation[axis]+pose.r1[axis]*x+pose.r2[axis]*z-pose.r3[axis]*y);
+    if(point[2]<=0)return null;
+    return{
+      x:pose.focal*point[0]/point[2]+pose.cx,
+      y:pose.focal*point[1]/point[2]+pose.cy,
+      depth:point[2]
+    };
+  });
+  if(projected.some(point=>!point))return null;
+  return[
+    {corners:[4,5,6,7],color:'#f5c542'},
+    {corners:[0,1,5,4],color:'#e84a5f'},
+    {corners:[1,2,6,5],color:'#3988d1'},
+    {corners:[2,3,7,6],color:'#46a36b'},
+    {corners:[3,0,4,7],color:'#a86cc1'}
+  ].map(face=>({
+    color:face.color,
+    points:face.corners.map(index=>projected[index]),
+    depth:face.corners.reduce((sum,index)=>sum+projected[index].depth,0)/4
+  })).sort((a,b)=>b.depth-a.depth);
+}
+
+function handleResult({quad,width,height,time,duration}){
+  workerBusy=false;
+  const now=performance.now();
+  resultCount++;
+  if(!resultWindowStart)resultWindowStart=now;
+  if(now-resultWindowStart>=1000){
+    detectorFps=Math.round(resultCount*1000/(now-resultWindowStart));
+    resultCount=0;
+    resultWindowStart=now;
+  }
+  if(quad){
+    if(!smoothedQuad||now-lastFoundAt>350)resetFilter();
+    const ordered=alignCornerOrder(quad,smoothedQuad);
+    smoothedQuad=ordered.map((point,i)=>({
+      x:filterValue(pointFilters[i][0],point.x,time),
+      y:filterValue(pointFilters[i][1],point.y,time)
+    }));
+    targetWidth=width;targetHeight=height;lastFoundAt=now;
+    cube=projectCube(smoothedQuad,width,height);
+  }
+  if(now-lastStatusAt>500){
+    lastStatusAt=now;
+    setStatus(smoothedQuad&&now-lastFoundAt<350
+      ? `${cube?'Tracking plane + cube':'Tracking corners'} · ${detectorFps} detector fps · ${width}×${height} · ${duration} ms`
+      : `Searching · ${detectorFps} detector fps · ${width}×${height}`);
+  }
+}
+
+function submitFrame(time){
+  if(!worker||workerBusy||video.readyState<2||!detectorWidth)return;
+  workerBusy=true;
+  lastSubmit=time;
+  sampleContext.drawImage(video,0,0,detectorWidth,detectorHeight);
+  const pixels=sampleContext.getImageData(0,0,detectorWidth,detectorHeight).data;
+  worker.postMessage({
+    pixels:pixels.buffer,
+    width:detectorWidth,
+    height:detectorHeight,
+    time
+  },[pixels.buffer]);
+}
+
+function onVideoFrame(time){
+  if(!stream)return;
+  submitFrame(time);
+  if(video.requestVideoFrameCallback){
+    videoFrameId=video.requestVideoFrameCallback(onVideoFrame);
+  }
+}
+
+function drawQuad(now){
+  draw.clearRect(0,0,overlay.width,overlay.height);
+  if(!smoothedQuad||!lastFoundAt)return;
+  const age=now-lastFoundAt;
+  if(age>420){
+    if(smoothedQuad){resetFilter();lastFoundAt=0;setStatus('Searching for the enclosed white box…')}
+    return;
+  }
+  const opacity=age<100?1:1-(age-100)/320;
+  if(opacity<=0)return;
+  const sx=overlay.width/targetWidth,sy=overlay.height/targetHeight;
+  const points=smoothedQuad.map(p=>({x:p.x*sx,y:p.y*sy}));
+  draw.globalAlpha=opacity;
+  draw.lineWidth=Math.max(3,Math.min(overlay.width,overlay.height)*.006);
+  draw.strokeStyle='#fff';
+  draw.beginPath();
+  draw.moveTo(points[0].x,points[0].y);
+  for(let i=1;i<4;i++)draw.lineTo(points[i].x,points[i].y);
+  draw.closePath();draw.stroke();
+  if(cube){
+    draw.lineWidth=Math.max(2,Math.min(overlay.width,overlay.height)*.003);
+    for(const face of cube){
+      draw.beginPath();
+      draw.moveTo(face.points[0].x*sx,face.points[0].y*sy);
+      for(let i=1;i<face.points.length;i++)draw.lineTo(face.points[i].x*sx,face.points[i].y*sy);
+      draw.closePath();
+      draw.fillStyle=face.color;draw.fill();
+      draw.strokeStyle='#171717';draw.stroke();
+    }
+  }
+  const labels=['A','B','C','D'];
+  const colors=['#ff4040','#40ff70','#40a0ff','#ffd740'];
+  const radius=Math.max(9,Math.min(overlay.width,overlay.height)*.018);
+  draw.font=`bold ${radius*1.35}px system-ui`;
+  draw.textAlign='center';draw.textBaseline='middle';
+  points.forEach((point,i)=>{
+    draw.beginPath();draw.arc(point.x,point.y,radius,0,Math.PI*2);
+    draw.fillStyle=colors[i];draw.fill();
+    draw.lineWidth=Math.max(2,radius*.18);draw.strokeStyle='#111';draw.stroke();
+    draw.fillStyle='#111';draw.fillText(labels[i],point.x,point.y);
+  });
+  draw.globalAlpha=1;
+}
+
+function render(time){
+  if(!stream)return;
+  if(!video.requestVideoFrameCallback&&time-lastSubmit>=1000/30)submitFrame(time);
+  drawQuad(time);
+  raf=requestAnimationFrame(render);
+}
+
+async function start(){
+  document.getElementById('start').disabled=true;
+  setStatus('Requesting camera…');
+  try{
+    worker=new Worker(new URL('./hiro-detector-worker.js',location.href));
+    worker.onmessage=event=>handleResult(event.data);
+    worker.onerror=event=>{
+      workerBusy=false;
+      setStatus(`Detector worker error: ${event.message||'unknown error'}`);
+    };
+    const cameraStream=await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{
+        facingMode:{ideal:'environment'},
+        width:{ideal:1280},
+        height:{ideal:720},
+        frameRate:{ideal:60,max:60}
+      }
+    });
+    stream=cameraStream;
+    video.srcObject=cameraStream;
+    await video.play();
+    layout();
+    document.getElementById('stop').disabled=false;
+    setStatus('Camera ready · looking for the marker…');
+    if(video.requestVideoFrameCallback){
+      videoFrameId=video.requestVideoFrameCallback(onVideoFrame);
+    }
+    raf=requestAnimationFrame(render);
+  }catch(error){
+    if(stream)stream.getTracks().forEach(track=>track.stop());
+    if(worker)worker.terminate();
+    stream=null;worker=null;
+    document.getElementById('start').disabled=false;
+    setStatus(`Camera/detector error: ${error.message||error}`);
+  }
+}
+
+function stop(){
+  if(raf)cancelAnimationFrame(raf);
+  if(videoFrameId&&video.cancelVideoFrameCallback)video.cancelVideoFrameCallback(videoFrameId);
+  if(stream)stream.getTracks().forEach(track=>track.stop());
+  if(worker)worker.terminate();
+  stream=null;worker=null;workerBusy=false;
+  video.srcObject=null;
+  draw.clearRect(0,0,overlay.width,overlay.height);
+  resetFilter();lastFoundAt=0;
+  document.getElementById('start').disabled=false;
+  document.getElementById('stop').disabled=true;
+  setStatus('Camera stopped.');
+}
+
+document.getElementById('start').onclick=start;
+document.getElementById('stop').onclick=stop;
+addEventListener('resize',layout);
+</script>
+</body>
+</html>
