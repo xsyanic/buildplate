@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Buildplate AR</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif;background:linear-gradient(#78b4ff,#cfe8ff 60%,#8fbf6a) center/cover;touch-action:none}
+#gl{position:fixed;left:0;top:0;display:block;z-index:2}
+#arjs-video{position:fixed!important;left:0;top:0;z-index:1!important;pointer-events:none;max-width:none}
+.bar{position:fixed;left:0;right:0;display:flex;gap:6px;justify-content:center;padding:8px;z-index:5}
+#top{top:0}
+#hot{bottom:0;padding-bottom:max(10px,env(safe-area-inset-bottom));overflow-x:auto;justify-content:safe center}
+button{font:600 13px system-ui;border:2px solid #222;background:#8b8b8b;color:#fff;padding:8px 10px;border-radius:4px;box-shadow:inset -2px -2px #555,inset 2px 2px #c6c6c6;text-shadow:1px 1px #333;flex:none}
+button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7fd05f}
+.slot{width:44px;height:44px;padding:3px;display:flex;align-items:center;justify-content:center}
+.slot canvas{width:34px;height:34px;image-rendering:pixelated}
+#msg{position:fixed;top:56px;left:0;right:0;text-align:center;color:#fff;font:12px system-ui;text-shadow:1px 1px #000;z-index:6;pointer-events:none;padding:0 12px}
+#mk{position:fixed;z-index:9;left:50%;top:50%;transform:translate(-50%,-50%);background:#2b2b2b;color:#fff;border:3px solid #111;padding:12px;width:min(92vw,340px);display:none;font:13px system-ui;text-align:center}
+#mk img{max-width:200px;max-height:200px;background:#555;margin:8px auto;display:block;min-height:60px}
+#mk a{color:#8fd}
+</style></head><body>
+<div id="top" class="bar"><button id="mode">Mode: Place</button><button id="ar">AR Camera</button><button id="mkb">Marker</button><button id="clr">Reset</button></div>
+<div id="msg">Drag to orbit · pinch/scroll to zoom · tap to build</div>
+<div id="hot" class="bar"></div>
+<div id="mk"><b>Marker</b>
+<img id="mkimg" alt="Hiro (default)">
+<div style="margin:6px 0"><button id="pick">Choose image…</button> <button id="hiro">Use Hiro</button><input id="up" type="file" accept="image/*" hidden></div>
+<div>Plate size <input id="sz" type="range" min="0.4" max="3" step="0.1" value="1"></div>
+<div>Smoothing <input id="sm" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+<div style="margin:8px 0;opacity:.85">Default is the Hiro marker. For a custom one, pick your full printed marker (black border + your image; the border is detected automatically) or just the center picture and a printable marker is built for you. Print it flat, matte, evenly lit, with a thick black border. <a id="dl" download="marker.png" style="display:none">Save marker image</a></div>
+<button id="mkc">Done</button></div>
+
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+window.THREE=Object.assign({},THREE); // AR.js (UMD) expects a global THREE
+const $=id=>document.getElementById(id),msg=t=>{$('msg').textContent=t};
+
+// ---- Textures (sources tried in order; add alternatives here) ----
+const SRC=[
+ n=>`https://assets.mcasset.cloud/26.3/assets/minecraft/textures/block/${n}.png`,
+ n=>`https://cdn.jsdelivr.net/gh/InventivetalentDev/minecraft-assets@1.21.4/assets/minecraft/textures/block/${n}.png`,
+ n=>`https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.21.4/assets/minecraft/textures/block/${n}.png`
+];
+const TINT='#91bd59';
+const B=[['grass_block',TINT],['dirt','#86603f'],['stone','#7d7d7d'],['oak_planks','#b08a4f'],['cobblestone','#6e6e6e'],
+ ['bricks','#965144'],['glass','#bfe6ee'],['sand','#dbcf9b'],['white_wool','#e8e8e8'],['glowstone','#e5b25a'],['oak_log','#6b5430','oak_log_top','oak_log_top']];
+const GL=6;
+function mkTex(src){const t=new THREE.Texture(src);t.magFilter=t.minFilter=THREE.NearestFilter;t.colorSpace=THREE.SRGBColorSpace;t.needsUpdate=true;return t}
+function fb(c){const cv=document.createElement('canvas');cv.width=cv.height=16;const g=cv.getContext('2d');g.fillStyle=c;g.fillRect(0,0,16,16);
+ for(let i=0;i<70;i++){g.fillStyle=Math.random()<.5?'rgba(0,0,0,.14)':'rgba(255,255,255,.14)';g.fillRect(Math.random()*16|0,Math.random()*16|0,1+(Math.random()*2|0),1)}
+ return mkTex(cv)}
+function loadImg(name,cb){let i=0;(function n(){if(i>=SRC.length)return;const im=new Image();im.crossOrigin='anonymous';im.onload=()=>cb(im);im.onerror=n;im.src=SRC[i++](name)})()}
+function tint(im){const c=document.createElement('canvas');c.width=im.width;c.height=im.height;const g=c.getContext('2d');
+ g.drawImage(im,0,0);g.globalCompositeOperation='multiply';g.fillStyle=TINT;g.fillRect(0,0,c.width,c.height);
+ g.globalCompositeOperation='destination-in';g.drawImage(im,0,0);return c}
+function setTex(m,src){m.map=mkTex(src);m.needsUpdate=true;icons()}
+const MC={};
+function fm(name,col,mode){const k=name+mode;if(MC[k])return MC[k];
+ const m=new THREE.MeshBasicMaterial({map:fb(col),vertexColors:true,transparent:name=='glass'});MC[k]=m;
+ if(mode=='side')loadImg('grass_block_side',im=>{setTex(m,im);
+  loadImg('grass_block_side_overlay',ov=>{const c=document.createElement('canvas');c.width=im.width;c.height=im.height;
+   const g=c.getContext('2d');g.drawImage(im,0,0);g.drawImage(tint(ov),0,0);setTex(m,c)})});
+ else loadImg(name,im=>setTex(m,mode=='tint'?tint(im):im));
+ return m}
+const FS=[];
+function faces(i){if(FS[i])return FS[i];const [n,c,top,bot]=B[i];let s,t,b;
+ if(n=='grass_block'){s=fm(n,TINT,'side');t=fm('grass_block_top',TINT,'tint');b=fm('dirt','#86603f','')}
+ else{s=fm(n,c,'');t=top?fm(top,c,''):s;b=bot?fm(bot,c,''):s}
+ return FS[i]=[s,s,t,b,s,s]}
+
+// ---- Scene / buildplate ----
+const R=new THREE.WebGLRenderer({antialias:true,alpha:true});R.setPixelRatio(Math.min(devicePixelRatio,2.5));R.domElement.id='gl';document.body.appendChild(R.domElement);
+const S=new THREE.Scene(),C=new THREE.PerspectiveCamera(50,1,.1,200);
+const N=16,H=16,plate=new THREE.Group(),holder=new THREE.Group();S.add(plate);
+const world=new Map(),key=(x,y,z)=>x+','+y+','+z;let dirty=true,mesh=null;
+const rim=new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(N,H,N)),new THREE.LineBasicMaterial({color:0xffffff,transparent:true,opacity:.3}));rim.position.y=H/2;plate.add(rim);
+const cursor=new THREE.Mesh(new THREE.BoxGeometry(1.02,1.02,1.02),new THREE.MeshBasicMaterial({color:0xffffff,wireframe:true}));cursor.visible=false;plate.add(cursor);
+function put(x,y,z,i){if(x<-8||x>7||z<-8||z>7||y<0||y>=H||world.has(key(x,y,z)))return;world.set(key(x,y,z),i);dirty=true}
+function del(x,y,z){if(world.delete(key(x,y,z)))dirty=true}
+// Smooth lighting: sky + block light flood fill, per-vertex AO, face shading
+const DIRS=[[1,0,0,0,0,-1,0,1,0],[-1,0,0,0,0,1,0,1,0],[0,1,0,1,0,0,0,0,-1],[0,-1,0,1,0,0,0,0,1],[0,0,1,1,0,0,0,1,0],[0,0,-1,-1,0,0,0,1,0]];
+const SH=[.6,.6,1,.5,.8,.8],AOF=[.55,.72,.86,1],CO=[[-1,-1],[1,-1],[1,1],[-1,1]],NB=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+const inb=(x,y,z)=>x>=-8&&x<8&&z>=-8&&z<8&&y>=-1&&y<=16;
+const blk=(x,y,z)=>!inb(x,y,z)?-1:y==-1?0:world.has(key(x,y,z))?world.get(key(x,y,z)):-1;
+const opq=(x,y,z)=>{const b=blk(x,y,z);return b>=0&&b!=GL};
+const ix=(x,y,z)=>((y+1)*16+(z+8))*16+(x+8);
+function relax(L,q){for(let h=0;h<q.length;h++){const[x,y,z]=q[h],l=L[ix(x,y,z)];if(l<2)continue;
+ for(const[dx,dy,dz]of NB){const a=x+dx,b=y+dy,c=z+dz;if(inb(a,b,c)&&!opq(a,b,c)&&L[ix(a,b,c)]<l-1){L[ix(a,b,c)]=l-1;q.push([a,b,c])}}}}
+function rebuild(){
+ const Sk=new Uint8Array(4608),Bl=new Uint8Array(4608),q=[],q2=[];
+ for(let x=-8;x<8;x++)for(let z=-8;z<8;z++){let lit=1;for(let y=16;y>=-1;y--){if(opq(x,y,z))lit=0;if(lit){Sk[ix(x,y,z)]=15;q.push([x,y,z])}}}
+ relax(Sk,q);
+ world.forEach((i,k)=>{if(B[i][0]=='glowstone'){const[x,y,z]=k.split(',').map(Number);Bl[ix(x,y,z)]=15;q2.push([x,y,z])}});relax(Bl,q2);
+ const sk=(x,y,z)=>inb(x,y,z)?Sk[ix(x,y,z)]:15,bk=(x,y,z)=>inb(x,y,z)?Bl[ix(x,y,z)]:0,buf=new Map();
+ const add=(x,y,z,i)=>{const fs=faces(i);for(let d=0;d<6;d++){const D=DIRS[d],cx=x+D[0],cy=y+D[1],cz=z+D[2],nb=blk(cx,cy,cz);
+  if(nb>=0&&(nb!=GL||i==GL))continue;
+  const m=fs[d];let E=buf.get(m);if(!E)buf.set(m,E={p:[],n:[],u:[],c:[],i:[]});
+  const cs=sk(cx,cy,cz),cb=bk(cx,cy,cz),br=[];
+  for(let t=0;t<4;t++){const su=CO[t][0],sv=CO[t][1];
+   const p1=[cx+su*D[3],cy+su*D[4],cz+su*D[5]],p2=[cx+sv*D[6],cy+sv*D[7],cz+sv*D[8]],p3=[p1[0]+sv*D[6],p1[1]+sv*D[7],p1[2]+sv*D[8]];
+   const o1=opq(...p1),o2=opq(...p2),o3=opq(...p3),both=o1&&o2,ao=both?0:3-o1-o2-o3;
+   const g=(p,o,f,c)=>o?c:f(...p);
+   const s=(cs+g(p1,o1,sk,cs)+g(p2,o2,sk,cs)+(both||o3?cs:sk(...p3)))/4,bb=(cb+g(p1,o1,bk,cb)+g(p2,o2,bk,cb)+(both||o3?cb:bk(...p3)))/4;
+   const L=Math.max(s,bb),v=SH[d]*AOF[ao]*(.06+.94*Math.pow(.8,15-L)),lv=Math.pow(v,2.2);br.push(v);
+   E.p.push(x+.5+.5*(D[0]+su*D[3]+sv*D[6]),y+.5+.5*(D[1]+su*D[4]+sv*D[7]),z+.5+.5*(D[2]+su*D[5]+sv*D[8]));
+   E.n.push(D[0],D[1],D[2]);E.u.push((su+1)/2,(sv+1)/2);E.c.push(lv,lv,lv)}
+  const o=E.p.length/3-4;
+  E.i.push(...(br[0]+br[2]>br[1]+br[3]?[o,o+1,o+2,o,o+2,o+3]:[o+1,o+2,o+3,o+1,o+3,o]))}};
+ for(let x=-8;x<8;x++)for(let z=-8;z<8;z++)add(x,-1,z,0);
+ world.forEach((i,k)=>{const[x,y,z]=k.split(',').map(Number);add(x,y,z,i)});
+ let P=[],Nn=[],U=[],Cc=[],I=[],vo=0;const mats=[],groups=[];
+ buf.forEach((e,m)=>{const st=I.length;for(const v of e.i)I.push(v+vo);vo+=e.p.length/3;P=P.concat(e.p);Nn=Nn.concat(e.n);U=U.concat(e.u);Cc=Cc.concat(e.c);groups.push([st,I.length-st,mats.length]);mats.push(m)});
+ const geom=new THREE.BufferGeometry();
+ geom.setAttribute('position',new THREE.Float32BufferAttribute(P,3));geom.setAttribute('normal',new THREE.Float32BufferAttribute(Nn,3));
+ geom.setAttribute('uv',new THREE.Float32BufferAttribute(U,2));geom.setAttribute('color',new THREE.Float32BufferAttribute(Cc,3));
+ geom.setIndex(I);groups.forEach(a=>geom.addGroup(...a));
+ if(mesh){plate.remove(mesh);mesh.geometry.dispose()}
+ mesh=new THREE.Mesh(geom,mats);plate.add(mesh)}
+function starter(){world.clear();dirty=true;
+ for(let x=-3;x<=2;x++)for(let z=-3;z<=2;z++)put(x,0,z,3);
+ for(let y=1;y<=3;y++)for(let x=-3;x<=2;x++)for(let z=-3;z<=2;z++){
+  if(x>-3&&x<2&&z>-3&&z<2)continue;if(x==0&&z==2&&y<3)continue;
+  const corner=(x==-3||x==2)&&(z==-3||z==2);
+  put(x,y,z,corner?10:(y==2&&!(x==-3||x==2)==!(z==-3||z==2)?3:y==2?6:4))}
+ for(let x=-4;x<=3;x++)for(let z=-4;z<=3;z++)put(x,4,z,5)}
+starter();
+
+// ---- Hotbar / buttons ----
+let sel=3,removeMode=false;const hot=$('hot');
+function icons(){B.forEach((b,i)=>{const cv=hot.children[i];if(!cv)return;const g=cv.firstChild.getContext('2d'),im=faces(i)[0].map.image;g.imageSmoothingEnabled=false;g.clearRect(0,0,34,34);g.drawImage(im,0,0,34,34)})}
+B.forEach((b,i)=>{const s=document.createElement('button');s.className='slot'+(i==sel?' on':'');const cv=document.createElement('canvas');cv.width=cv.height=34;s.appendChild(cv);hot.appendChild(s);
+ s.onclick=()=>{sel=i;[...hot.children].forEach((c,j)=>c.classList.toggle('on',j==i));setMode(false)}});
+icons();
+function setMode(r){removeMode=r;$('mode').textContent='Mode: '+(r?'Remove':'Place')}
+$('mode').onclick=()=>setMode(!removeMode);$('clr').onclick=starter;
+
+// ---- AR.js marker tracking ----
+const V='3.4.5',LIBS=[`https://cdn.jsdelivr.net/npm/@ar-js-org/ar.js@${V}/three.js/build/ar-threex.js`,`https://unpkg.com/@ar-js-org/ar.js@${V}/three.js/build/ar-threex.js`];
+const CAMS=[`https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@${V}/data/data/camera_para.dat`,'https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@master/data/data/camera_para.dat','https://raw.githubusercontent.com/AR-js-org/AR.js/master/data/data/camera_para.dat'];
+const HIRO=[`https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@${V}/data/data/patt.hiro`,'https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@master/data/data/patt.hiro','https://raw.githubusercontent.com/AR-js-org/AR.js/master/data/data/patt.hiro'];
+const CAP=960,GRACE=250; // detection canvas long side (px) / ms to hold the pose after a missed detection
+const cache={};
+async function firstOk(urls,k){if(cache[k])return cache[k];for(const u of urls){try{const r=await fetch(u);if(r.ok)return cache[k]=URL.createObjectURL(await r.blob())}catch(e){}}throw new Error('Could not download AR data')}
+function loadLib(){if(window.THREEx)return Promise.resolve();let i=0;return new Promise((res,rej)=>{(function n(){if(i>=LIBS.length)return rej(new Error('Could not load AR.js'));const t=document.createElement('script');t.src=LIBS[i++];t.onload=res;t.onerror=()=>{t.remove();n()};document.head.appendChild(t)})()})}
+let patt=null,arOn=false,k=1,AR=null,needR=false,smooth=.6;
+const setScale=()=>holder.scale.setScalar(k/16);
+const ARcam=new THREE.PerspectiveCamera(),SM=new THREE.Group(),root=new THREE.Group();SM.add(holder);SM.visible=false;
+// One Euro filter on the marker pose: very steady when still, almost lag-free when moving.
+const F={p:new THREE.Vector3(),q:new THREE.Quaternion(),dp:0,dq:0,has:false,t:0,seen:0},tp=new THREE.Vector3(),tq=new THREE.Quaternion(),ts=new THREE.Vector3();
+const al=(c,dt)=>{const r=6.2832*c*dt;return r/(r+1)},lp=(a,x,y)=>y+a*(x-y);
+function feed(now){root.matrix.decompose(tp,tq,ts);
+ if(!F.has){F.p.copy(tp);F.q.copy(tq);F.dp=F.dq=0;F.has=true;F.t=now;return}
+ const dt=Math.max(.001,(now-F.t)/1000),minC=3-2.7*smooth;F.t=now;
+ F.dp=lp(al(1,dt),F.p.distanceTo(tp)/dt,F.dp);F.p.lerp(tp,al(minC+15*F.dp,dt));
+ if(tq.dot(F.q)<0)tq.set(-tq.x,-tq.y,-tq.z,-tq.w);
+ F.dq=lp(al(1,dt),2*Math.acos(Math.min(1,Math.abs(F.q.dot(tq))))/dt,F.dq);F.q.slerp(tq,al(minC+6*F.dq,dt))}
+function detect(){if(!AR)return;AR.ctx.update(AR.video);const now=performance.now();
+ if(root.visible){feed(now);F.seen=now;SM.position.copy(F.p);SM.quaternion.copy(F.q);if(!SM.visible){SM.visible=true;msg('Marker found')}needR=true}
+ else if(SM.visible&&now-F.seen>GRACE){SM.visible=false;F.has=false;needR=true;msg('Marker lost. Point the camera at your marker.')}}
+function armFrame(){if(!AR||!AR.video.requestVideoFrameCallback)return;AR.rv=AR.video.requestVideoFrameCallback(()=>{detect();armFrame()})}
+function arLayout(){if(!AR)return;const v=AR.video;if(!v.videoWidth)return;const W=innerWidth,Hh=innerHeight,a=v.videoWidth/v.videoHeight;
+ let w=W,h=W/a;if(h<Hh){h=Hh;w=Hh*a}const ml=-(w-W)/2,mt=-(h-Hh)/2;
+ for(const e of[v,R.domElement]){e.style.width=w+'px';e.style.height=h+'px';e.style.marginLeft=ml+'px';e.style.marginTop=mt+'px'}
+ R.setSize(w,h,false)}
+// ---- marker image -> AR.js .patt (4 rotations, BGR, 16x16) ----
+function analyze(im){const sc=Math.min(1,1024/Math.max(im.width,im.height)),w=Math.round(im.width*sc),h=Math.round(im.height*sc),c=document.createElement('canvas');c.width=w;c.height=h;
+ const g=c.getContext('2d',{willReadFrequently:true});g.fillStyle='#fff';g.fillRect(0,0,w,h);g.drawImage(im,0,0,w,h);const d=g.getImageData(0,0,w,h).data;
+ const dk=(x,y)=>{const i=(y*w+x)*4;return d[i]*.299+d[i+1]*.587+d[i+2]*.114<90};
+ const rr=[],cc=[];for(let y=0;y<h;y++){let n=0;for(let x=0;x<w;x++)n+=dk(x,y);rr.push(n/w)}for(let x=0;x<w;x++){let n=0;for(let y=0;y<h;y++)n+=dk(x,y);cc.push(n/h)}
+ const f=(a,r)=>{let i=0;while(i<a.length&&a[i]<.35)i++;let j=a.length-1;while(j>=0&&a[j]<.35)j--;return[i,j]},[y0,y1]=f(rr),[x0,x1]=f(cc),bw=x1-x0+1,bh=y1-y0+1;
+ let ok=bw>40&&bh>40;
+ if(ok){const band=(xa,ya,xb,yb)=>{let n=0,t=0;for(let y=ya;y<yb;y++)for(let x=xa;x<xb;x++){t++;n+=dk(x,y)}return n/t},bt=Math.round(bw*.15),bv=Math.round(bh*.15);
+  ok=[band(x0,y0,x1,y0+bv),band(x0,y1-bv,x1,y1),band(x0,y0,x0+bt,y1),band(x1-bt,y0,x1,y1)].every(v=>v>.85)}
+ const sq=(sx,sy,sw,sh,n)=>{const o=document.createElement('canvas');o.width=o.height=n;const q=o.getContext('2d');q.fillStyle='#fff';q.fillRect(0,0,n,n);q.drawImage(c,sx,sy,sw,sh,0,0,n,n);return o};
+ if(ok){const full=document.createElement('canvas');full.width=bw;full.height=bh;full.getContext('2d').drawImage(c,x0,y0,bw,bh,0,0,bw,bh);
+  return{inner:sq(x0+bw*.25,y0+bh*.25,bw*.5,bh*.5,128),full}}
+ const m=Math.min(w,h),inner=sq((w-m)/2,(h-m)/2,m,m,128),full=document.createElement('canvas');full.width=full.height=960;const q=full.getContext('2d');
+ q.fillStyle='#fff';q.fillRect(0,0,960,960);q.fillStyle='#000';q.fillRect(80,80,800,800);q.drawImage(inner,280,280,400,400);return{inner,full}}
+function encodePatt(inner){const N=128,cv=document.createElement('canvas');cv.width=cv.height=N;const g=cv.getContext('2d',{willReadFrequently:true});g.imageSmoothingQuality='high';let s='';
+ for(let o=0;o<4;o++){g.setTransform(1,0,0,1,0,0);g.fillStyle='#fff';g.fillRect(0,0,N,N);g.translate(N/2,N/2);g.rotate(-o*Math.PI/2);g.drawImage(inner,-N/2,-N/2,N,N);
+  const d=g.getImageData(0,0,N,N).data;if(o)s+='\n';
+  for(let ch=2;ch>=0;ch--)for(let y=0;y<16;y++){const row=[];for(let x=0;x<16;x++){let a=0;for(let j=0;j<8;j++)for(let i=0;i<8;i++)a+=d[((y*8+j)*N+x*8+i)*4+ch];row.push(String(Math.round(a/64)).padStart(3))}s+=row.join(' ')+'\n'}}
+ return s}
+$('pick').onclick=()=>$('up').click();
+$('up').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image();im.onerror=()=>msg('Could not read that image.');
+ im.onload=()=>{const{inner,full}=analyze(im);if(patt)URL.revokeObjectURL(patt);patt=URL.createObjectURL(new Blob([encodePatt(inner)],{type:'text/plain'}));
+  const url=full.toDataURL('image/png');$('mkimg').src=url;const d=$('dl');d.href=url;d.style.display='inline';msg('Marker set.');if(arOn){stopAR();startAR()}};
+ im.src=URL.createObjectURL(f);e.target.value=''};
+$('hiro').onclick=()=>{patt=null;$('mkimg').removeAttribute('src');$('dl').style.display='none';msg('Using Hiro marker.');if(arOn){stopAR();startAR()}};
+$('sz').oninput=e=>{k=+e.target.value;setScale()};$('sm').oninput=e=>{smooth=+e.target.value};
+$('mkb').onclick=()=>$('mk').style.display='block';$('mkc').onclick=()=>$('mk').style.display='none';
+async function startAR(){
+ $('ar').disabled=true;
+ try{
+  msg('Loading AR engine…');await loadLib();
+  const camUrl=await firstOk(CAMS,'cam'),pattUrl=patt||await firstOk(HIRO,'hiro');
+  msg('Starting camera…');
+  const por=innerHeight>innerWidth,src=new THREEx.ArToolkitSource({sourceType:'webcam',sourceWidth:por?720:1280,sourceHeight:por?1280:720,displayWidth:innerWidth,displayHeight:innerHeight});
+  await new Promise((res,rej)=>src.init(res,rej));
+  const v=src.domElement;v.muted=true;if(!v.isConnected)document.body.appendChild(v);try{await v.play()}catch(e){}
+  const tr=v.srcObject&&v.srcObject.getVideoTracks()[0];
+  if(tr){try{await tr.applyConstraints({frameRate:{ideal:60}})}catch(e){}try{await tr.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch(e){}}
+  const sc=CAP/Math.max(v.videoWidth,v.videoHeight),cw=Math.round(v.videoWidth*sc/2)*2,ch=Math.round(v.videoHeight*sc/2)*2;
+  const ctx=new THREEx.ArToolkitContext({cameraParametersUrl:camUrl,detectionMode:'mono',canvasWidth:cw,canvasHeight:ch,maxDetectionRate:120,patternRatio:.5,imageSmoothingEnabled:true});
+  await new Promise(r=>ctx.init(r));
+  try{ctx.arController.setThresholdMode(5)}catch(e){} // adaptive threshold: copes with uneven light
+  ARcam.projectionMatrix.copy(ctx.getProjectionMatrix());ARcam.projectionMatrixInverse.copy(ARcam.projectionMatrix).invert();
+  root.visible=false;S.add(root);S.add(SM);S.remove(plate);holder.add(plate);plate.position.set(0,0,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);setScale();
+  new THREEx.ArMarkerControls(ctx,root,{type:'pattern',patternUrl:pattUrl,minConfidence:.5});
+  AR={src,video:v,ctx,por,rv:0,ct:0};F.has=false;SM.visible=false;arOn=true;arLayout();cursor.visible=false;
+  armFrame();$('ar').classList.add('on');msg('Point the camera at your marker')
+ }catch(err){msg('AR failed: '+(err&&(err.message||err.name)||err)+'. Needs https/localhost and camera access.');stopAR()}
+ $('ar').disabled=false}
+function stopAR(){arOn=false;
+ if(AR){try{if(AR.rv)AR.video.cancelVideoFrameCallback(AR.rv)}catch(e){}try{AR.video.srcObject&&AR.video.srcObject.getTracks().forEach(t=>t.stop())}catch(e){}try{AR.ctx.arController.dispose()}catch(e){}AR.video.remove()}
+ AR=null;S.remove(root);S.remove(SM);SM.visible=false;S.add(plate);plate.position.set(0,0,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);
+ for(const p of['width','height','marginLeft','marginTop'])R.domElement.style[p]='';
+ $('ar').classList.remove('on');resize();upd()}
+$('ar').onclick=()=>arOn?stopAR():startAR();
+
+// ---- Orbit (preview) + tap to build ----
+let th=.8,ph=1,rad=26,ptrs=new Map(),pd=0,moved=0,down=null;
+function upd(){C.position.set(rad*Math.sin(ph)*Math.sin(th),rad*Math.cos(ph)+3,rad*Math.sin(ph)*Math.cos(th));C.lookAt(0,3,0)}
+function resize(){if(arOn){if((innerHeight>innerWidth)!=AR.por){stopAR();startAR()}else arLayout();return}R.setSize(innerWidth,innerHeight);C.aspect=innerWidth/innerHeight;C.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();upd();
+const ray=new THREE.Raycaster(),v2=new THREE.Vector2();
+function pick(cv,cx,cy){if(arOn&&!SM.visible)return null;const r=cv.getBoundingClientRect();
+ v2.set((cx-r.left)/r.width*2-1,-((cy-r.top)/r.height)*2+1);ray.setFromCamera(v2,arOn?ARcam:C);
+ const h=mesh&&ray.intersectObject(mesh)[0];if(!h)return null;
+ const n=h.face.normal,s=removeMode?-.5:.5,p=plate.worldToLocal(h.point.clone());
+ const c=[Math.floor(p.x+n.x*s),Math.floor(p.y+n.y*s),Math.floor(p.z+n.z*s)];return removeMode&&c[1]<0?null:{c}}
+function attach(cv){
+ cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);moved=0;down=1});
+ cv.addEventListener('pointermove',e=>{const p=ptrs.get(e.pointerId);
+  if(!p){if(arOn)return;const r=pick(cv,e.clientX,e.clientY);cursor.visible=!!r;if(r)cursor.position.set(r.c[0]+.5,r.c[1]+.5,r.c[2]+.5);return}
+  if(arOn){moved+=Math.abs(e.clientX-p[0])+Math.abs(e.clientY-p[1]);return}
+  if(ptrs.size==2){ptrs.set(e.pointerId,[e.clientX,e.clientY]);const[a,b]=[...ptrs.values()],d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(pd)rad=Math.min(50,Math.max(8,rad*pd/d));pd=d;moved=99}
+  else{const dx=e.clientX-p[0],dy=e.clientY-p[1];moved+=Math.abs(dx)+Math.abs(dy);th-=dx*.008;ph=Math.min(1.5,Math.max(.15,ph-dy*.008));ptrs.set(e.pointerId,[e.clientX,e.clientY])}
+  upd()});
+ cv.addEventListener('pointerup',e=>{ptrs.delete(e.pointerId);pd=0;
+  if(moved<8&&down){const r=pick(cv,e.clientX,e.clientY);if(r){const[x,y,z]=r.c;removeMode?del(x,y,z):put(x,y,z,sel)}}
+  cursor.visible=false;down=null});
+ cv.addEventListener('pointercancel',e=>{ptrs.delete(e.pointerId);pd=0});
+ cv.addEventListener('wheel',e=>{if(!arOn){rad=Math.min(50,Math.max(8,rad+e.deltaY*.02));upd()}})}
+attach(R.domElement);
+function tick(){if(dirty){rebuild();dirty=false}}
+(function loop(){requestAnimationFrame(loop);
+ if(arOn){if(!AR)return;const v=AR.video;if(!v.requestVideoFrameCallback&&v.currentTime!==AR.ct){AR.ct=v.currentTime;detect()}
+  const d=dirty;tick();if(needR||d){needR=false;R.render(S,ARcam)}return}
+ tick();R.render(S,C)})();
+</script></body></html>
