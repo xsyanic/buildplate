@@ -23,7 +23,7 @@ button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7
 <div id="mk"><b>Marker tracking</b>
 <div>Plate size <input id="sz" type="range" min="0.4" max="3" step="0.1" value="1"></div>
 <div>Smoothing <input id="sm" type="range" min="0" max="1" step="0.05" value="0.6"></div>
-<div style="margin:8px 0;opacity:.85">Tracking uses the four corners of the inner white square. Print the marker flat with a thick black frame, and keep it evenly lit.</div>
+<div style="margin:8px 0;opacity:.85">Tracking uses all four corners when visible and can estimate missing corners during close-ups from the last complete view. Print the marker flat with a thick black frame, and keep it evenly lit.</div>
 <button id="mkc">Done</button></div>
 
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
@@ -161,9 +161,11 @@ function quadStats(quad){
  const center=quad.reduce((p,q)=>({x:p.x+q.x/4,y:p.y+q.y/4}),{x:0,y:0});
  const size=quad.reduce((sum,p,i)=>sum+Math.hypot(p.x-quad[(i+1)%4].x,p.y-quad[(i+1)%4].y),0)/4;
  return{center,size}}
-function validQuad(quad,width,height){
+function validQuad(quad,width,height,allowOutside=false){
  if(!Array.isArray(quad)||quad.length!==4||quad.some(p=>
-  !Number.isFinite(p?.x)||!Number.isFinite(p?.y)||p.x<0||p.x>=width||p.y<0||p.y>=height))return false;
+  !Number.isFinite(p?.x)||!Number.isFinite(p?.y)||
+  (allowOutside?(p.x< -width||p.x>2*width||p.y< -height||p.y>2*height):
+   p.x<0||p.x>=width||p.y<0||p.y>=height)))return false;
  let sign=0,area=0;
  for(let i=0;i<4;i++){
   const a=quad[i],b=quad[(i+1)%4],c=quad[(i+2)%4];
@@ -177,6 +179,27 @@ function implausibleQuad(quad,reference){
  const a=quadStats(reference),b=quadStats(quad),scale=b.size/a.size;
  return !Number.isFinite(scale)||scale<.45||scale>2.2||
   Math.hypot(b.center.x-a.center.x,b.center.y-a.center.y)>Math.max(a.size*1.5,20)}
+function inferQuadFromVisible(reference,observed,indices){
+ if(indices.length<2)return null;
+ const centers=indices.reduce((sum,i)=>({
+  oldX:sum.oldX+reference[i].x/indices.length,
+  oldY:sum.oldY+reference[i].y/indices.length,
+  newX:sum.newX+observed[i].x/indices.length,
+  newY:sum.newY+observed[i].y/indices.length
+ }),{oldX:0,oldY:0,newX:0,newY:0});
+ let dot=0,cross=0,denominator=0;
+ for(const i of indices){
+  const oldX=reference[i].x-centers.oldX,oldY=reference[i].y-centers.oldY;
+  const newX=observed[i].x-centers.newX,newY=observed[i].y-centers.newY;
+  dot+=oldX*newX+oldY*newY;cross+=oldX*newY-oldY*newX;
+  denominator+=oldX*oldX+oldY*oldY}
+ const magnitude=Math.hypot(dot,cross);
+ if(denominator<1||magnitude<1)return null;
+ const scale=magnitude/denominator,cos=dot/magnitude,sin=cross/magnitude;
+ return reference.map(point=>{
+  const x=(point.x-centers.oldX)*scale,y=(point.y-centers.oldY)*scale;
+  return{x:centers.newX+x*cos-y*sin,y:centers.newY+x*sin+y*cos}});
+}
 function filterCorner(filter,value,now){
  if(!filter.initialized){filter.initialized=true;filter.raw=filter.value=value;filter.time=now;return value}
  const dt=Math.max(.001,(now-filter.time)/1000),derivative=(value-filter.raw)/dt;
@@ -210,10 +233,26 @@ function applyDetection(result){
  if(!AR)return;
  AR.busy=false;
  const now=performance.now();
- if(result.quad&&validQuad(result.quad,result.width,result.height)){
+ let quad=null,inferredCount=0;
+ if(result.quad){
   if(lastQuad&&now-F.seen>QUAD_RESET)resetQuadTracking();
-  const quad=alignQuad(result.quad,lastQuad);
-  if(!implausibleQuad(quad,lastQuad)&&planePose(quad,result.width,result.height)){
+  if(result.clipped){
+   if(validQuad(result.quad,result.width,result.height)&&lastQuad){
+    const observed=alignQuad(result.quad,lastQuad);
+    const visible=observed.map((p,i)=>({p,i})).filter(({p})=>
+     p.x>2&&p.x<result.width-3&&p.y>2&&p.y<result.height-3).map(({i})=>i);
+    if(visible.length>=2&&visible.length<=3){
+     const estimate=inferQuadFromVisible(lastQuad,observed,visible);
+     if(estimate&&validQuad(estimate,result.width,result.height,true)&&
+        !implausibleQuad(estimate,lastQuad)){
+      quad=estimate;inferredCount=4-visible.length}
+   }
+   }
+  }else if(validQuad(result.quad,result.width,result.height)){
+   const observed=alignQuad(result.quad,lastQuad);
+   if(!implausibleQuad(observed,lastQuad))quad=observed;
+  }
+  if(quad&&planePose(quad,result.width,result.height)){
    const filtered=quad.map((p,i)=>({x:filterCorner(cornerFilters[i][0],p.x,now),
     y:filterCorner(cornerFilters[i][1],p.y,now)}));
    const pose=planePose(filtered,result.width,result.height);
@@ -222,7 +261,8 @@ function applyDetection(result){
     setARProjection(pose,result.width,result.height);
     root.matrix.copy(markerMatrix(pose));
     feed(now);SM.position.copy(F.p);SM.quaternion.copy(F.q);SM.scale.copy(ts);
-    if(!SM.visible)msg('Marker found');
+    if(inferredCount)msg(`Marker clipped · estimating ${inferredCount} corner${inferredCount===1?'':'s'}`);
+    else if(!SM.visible)msg('Marker found');
     SM.visible=true;F.seen=now;resetLossTimer();needR=true;return}
   }
  }
@@ -238,7 +278,9 @@ function detect(now){
   AR.sampleContext.drawImage(AR.video,0,0,AR.width,AR.height);
   const pixels=AR.sampleContext.getImageData(0,0,AR.width,AR.height).data;
   AR.busy=true;
-  AR.worker.postMessage({pixels:pixels.buffer,width:AR.width,height:AR.height,time:now},[pixels.buffer])
+  AR.worker.postMessage({
+   pixels:pixels.buffer,width:AR.width,height:AR.height,time:now,allowClipped:true
+  },[pixels.buffer])
  }catch(error){msg('Camera frame processing failed: '+(error.message||error));stopAR()}}
 function armFrame(){
  if(!AR)return;
