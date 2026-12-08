@@ -12,6 +12,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#111;color:
 #overlay{z-index:2;pointer-events:none}
 #panel{position:fixed;z-index:3;top:env(safe-area-inset-top,0px);left:0;right:0;padding:12px;display:grid;gap:8px;justify-items:center;text-align:center;text-shadow:0 1px 3px #000}
 #controls{display:flex;gap:8px;justify-content:center}
+#frequency{display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap}
+#frequency input{width:min(140px,42vw)}
 button{font:600 14px system-ui;padding:9px 13px;border:2px solid #222;border-radius:5px;background:#ddd;color:#111}
 button:disabled{opacity:.55}
 #status{min-height:1.4em;font-weight:700}
@@ -23,6 +25,8 @@ button:disabled{opacity:.55}
 <canvas id="overlay"></canvas>
 <div id="panel">
   <div id="controls"><button id="start">Start camera</button><button id="stop" disabled>Stop</button></div>
+  <label id="frequency">Detection frequency <input id="frequencyInput" type="range" min="1" max="60" step="1" value="60">
+    <output id="frequencyValue">60 checks/s</output></label>
   <div id="status">Detector looks for a white square enclosed by a black border.</div>
   <div id="help">A–D mark detected corners. Close-up experiment: when clipping leaves two or three corners visible, the missing corners are inferred from the last complete frame and shown orange.</div>
 </div>
@@ -37,7 +41,7 @@ const sampleContext=sample.getContext('2d',{willReadFrequently:true});
 const status=document.getElementById('status');
 const workerResolution=Math.min(navigator.hardwareConcurrency||4,8)>=8?720:560;
 let stream=null,worker=null,raf=0,videoFrameId=0,workerBusy=false;
-let detectorWidth=0,detectorHeight=0,lastSubmit=0,lastFoundAt=0;
+let detectorWidth=0,detectorHeight=0,lastSubmit=-Infinity,lastFoundAt=0,detectorFrequency=60;
 let lastStatusAt=0,resultCount=0,resultWindowStart=0,detectorFps=0;
 let smoothedQuad=null,pointFilters=null,targetWidth=0,targetHeight=0,cube=null,inferredIndices=[];
 
@@ -212,7 +216,8 @@ function handleResult({quad,clipped,width,height,time,duration}){
 }
 
 function submitFrame(time){
-  if(!worker||workerBusy||video.readyState<2||!detectorWidth)return;
+  if(!worker||workerBusy||video.readyState<2||!detectorWidth||
+     time-lastSubmit<1000/detectorFrequency)return;
   workerBusy=true;
   lastSubmit=time;
   sampleContext.drawImage(video,0,0,detectorWidth,detectorHeight);
@@ -280,7 +285,7 @@ function drawQuad(now){
 
 function render(time){
   if(!stream)return;
-  if(!video.requestVideoFrameCallback&&time-lastSubmit>=1000/30)submitFrame(time);
+  if(!video.requestVideoFrameCallback)submitFrame(time);
   drawQuad(time);
   raf=requestAnimationFrame(render);
 }
@@ -339,6 +344,10 @@ function stop(){
 
 document.getElementById('start').onclick=start;
 document.getElementById('stop').onclick=stop;
+document.getElementById('frequencyInput').oninput=event=>{
+  detectorFrequency=Number(event.target.value);
+  document.getElementById('frequencyValue').textContent=`${detectorFrequency} checks/s`;
+};
 addEventListener('resize',layout);
 </script>
 </body>

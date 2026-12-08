@@ -23,6 +23,7 @@ button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7
 <div id="mk"><b>Marker tracking</b>
 <div>Plate size <input id="sz" type="range" min="0.4" max="3" step="0.1" value="1"></div>
 <div>Smoothing <input id="sm" type="range" min="0" max="1" step="0.05" value="0.6"></div>
+<div>Detection frequency <input id="df" type="range" min="1" max="60" step="1" value="60"> <output id="dfv">60 checks/s</output></div>
 <div style="margin:8px 0;opacity:.85">Tracking uses all four corners when visible and can estimate missing corners during close-ups from the last complete view. Print the marker flat with a thick black frame, and keep it evenly lit.</div>
 <button id="mkc">Done</button></div>
 
@@ -133,7 +134,7 @@ $('mode').onclick=()=>setMode(!removeMode);$('clr').onclick=starter;
 
 // ---- Native camera and inner-box marker tracking ----
 const DETECT=720,GRACE=2000,MOVING_GRACE=500,QUAD_RESET=350;
-let arOn=false,k=1,AR=null,needR=false,smooth=.6;
+let arOn=false,k=1,AR=null,needR=false,smooth=.6,detectFrequency=60;
 const setScale=()=>holder.scale.setScalar(k/16);
 const ARcam=new THREE.PerspectiveCamera(),SM=new THREE.Group(),root=new THREE.Group();
 SM.add(holder);SM.visible=false;root.matrixAutoUpdate=false;
@@ -141,7 +142,7 @@ SM.add(holder);SM.visible=false;root.matrixAutoUpdate=false;
 const F={p:new THREE.Vector3(),q:new THREE.Quaternion(),dp:0,dq:0,has:false,t:0,seen:0},tp=new THREE.Vector3(),tq=new THREE.Quaternion(),ts=new THREE.Vector3();
 const newCornerFilter=()=>({initialized:false,raw:0,value:0,derivative:0,time:0});
 let lastQuad=null,cornerFilters=Array.from({length:4},()=>[newCornerFilter(),newCornerFilter()]);
-let lostAt=null,lossGrace=GRACE;
+let lostAt=null,lossGrace=GRACE,inferredCorners=0;
 const al=(c,dt)=>{const r=6.2832*c*dt;return r/(r+1)},lp=(a,x,y)=>y+a*(x-y);
 function resetQuadTracking(){
  lastQuad=null;cornerFilters=Array.from({length:4},()=>[newCornerFilter(),newCornerFilter()])}
@@ -262,22 +263,23 @@ function applyDetection(result){
     root.matrix.copy(markerMatrix(pose));
     feed(now);SM.position.copy(F.p);SM.quaternion.copy(F.q);SM.scale.copy(ts);
     if(inferredCount)msg(`Marker clipped · estimating ${inferredCount} corner${inferredCount===1?'':'s'}`);
-    else if(!SM.visible)msg('Marker found');
+    else if(!SM.visible||inferredCorners)msg('Marker found');
+    inferredCorners=inferredCount;
     SM.visible=true;F.seen=now;resetLossTimer();needR=true;return}
   }
  }
  if(SM.visible){
   if(lostAt===null){lostAt=now;lossGrace=graceForMotion()}
   if(now-lostAt>lossGrace){
-   SM.visible=false;F.has=false;resetQuadTracking();resetLossTimer();
+   SM.visible=false;F.has=false;inferredCorners=0;resetQuadTracking();resetLossTimer();
    needR=true;msg('Marker lost. Point the camera at your marker.')}}
 }
 function detect(now){
- if(!AR||AR.busy||AR.video.readyState<2)return;
+ if(!AR||AR.busy||AR.video.readyState<2||now-AR.lastDetection<1000/detectFrequency)return;
  try{
   AR.sampleContext.drawImage(AR.video,0,0,AR.width,AR.height);
   const pixels=AR.sampleContext.getImageData(0,0,AR.width,AR.height).data;
-  AR.busy=true;
+  AR.busy=true;AR.lastDetection=now;
   AR.worker.postMessage({
    pixels:pixels.buffer,width:AR.width,height:AR.height,time:now,allowClipped:true
   },[pixels.buffer])
@@ -297,6 +299,7 @@ function arLayout(){if(!AR)return;const v=AR.video;if(!v.videoWidth)return;const
  for(const e of[v,R.domElement]){e.style.width=w+'px';e.style.height=h+'px';e.style.marginLeft=ml+'px';e.style.marginTop=mt+'px'}
  R.setSize(w,h,false)}
 $('sz').oninput=e=>{k=+e.target.value;setScale()};$('sm').oninput=e=>{smooth=+e.target.value};
+$('df').oninput=e=>{detectFrequency=+e.target.value;$('dfv').textContent=`${detectFrequency} checks/s`};
 $('mkb').onclick=()=>$('mk').style.display='block';$('mkc').onclick=()=>$('mk').style.display='none';
 async function startAR(){
  $('ar').disabled=true;
@@ -316,7 +319,7 @@ async function startAR(){
   const sampleContext=sample.getContext('2d',{willReadFrequently:true});
   if(!sampleContext)throw new Error('Could not create the marker detection canvas');
   worker=new Worker(new URL('./hiro/hiro-detector-worker.js',import.meta.url));
-  AR={video,stream,worker,width,height,sampleContext,busy:false,por:innerHeight>innerWidth,rv:0,rvType:null,ct:-1};
+  AR={video,stream,worker,width,height,sampleContext,busy:false,lastDetection:-Infinity,por:innerHeight>innerWidth,rv:0,rvType:null,ct:-1};
   worker.onmessage=event=>applyDetection(event.data);
   worker.onerror=event=>{
    if(AR?.worker!==worker)return;
@@ -326,7 +329,7 @@ async function startAR(){
    msg('Marker detector returned an unreadable result.');stopAR()};
   S.add(SM);S.remove(plate);holder.add(plate);
   plate.position.set(0,1,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);setScale();
-  F.has=false;resetQuadTracking();resetLossTimer();SM.visible=false;arOn=true;arLayout();cursor.visible=false;
+  F.has=false;inferredCorners=0;resetQuadTracking();resetLossTimer();SM.visible=false;arOn=true;arLayout();cursor.visible=false;
   armFrame();$('ar').classList.add('on');msg('Point the camera at the inner white square');
  }catch(err){
   if(AR)stopAR();
@@ -341,7 +344,7 @@ function stopAR(){arOn=false;
   AR.worker.terminate();AR.stream.getTracks().forEach(track=>track.stop());
   AR.video.pause();AR.video.srcObject=null;AR.video.remove()}
  AR=null;S.remove(root);S.remove(SM);SM.visible=false;S.add(plate);plate.position.set(0,0,0);plate.rotation.set(0,0,0);plate.scale.setScalar(1);
- F.has=false;resetQuadTracking();resetLossTimer();
+ F.has=false;inferredCorners=0;resetQuadTracking();resetLossTimer();
  for(const p of['width','height','marginLeft','marginTop'])R.domElement.style[p]='';
  $('ar').classList.remove('on');resize();upd()}
 $('ar').onclick=()=>arOn?stopAR():startAR();
