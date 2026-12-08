@@ -100,6 +100,42 @@ function quadFromHull(hull){
   return bestQuad.slice(first).concat(bestQuad.slice(0,first));
 }
 
+function hasDarkSquareFrame(quad,width,height,threshold){
+  const center=quad.reduce((point,corner)=>({
+    x:point.x+corner.x/4,y:point.y+corner.y/4
+  }),{x:0,y:0});
+  const inside=[];
+  for(const v of [.3,.5,.7])for(const u of [.3,.5,.7]){
+    const top=quad[0],right=quad[1],bottom=quad[2],left=quad[3];
+    const x=(1-u)*(1-v)*top.x+u*(1-v)*right.x+u*v*bottom.x+(1-u)*v*left.x;
+    const y=(1-u)*(1-v)*top.y+u*(1-v)*right.y+u*v*bottom.y+(1-u)*v*left.y;
+    inside.push(gray[Math.round(y)*width+Math.round(x)]);
+  }
+  inside.sort((a,b)=>a-b);
+  const darkThreshold=Math.min(threshold,inside[4]*.72);
+  let visibleSides=0,framedSides=0;
+  for(let i=0;i<4;i++){
+    const a=quad[i],b=quad[(i+1)%4],length=Math.hypot(b.x-a.x,b.y-a.y);
+    const mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
+    let nx=mx-center.x,ny=my-center.y;
+    const normalLength=Math.hypot(nx,ny);
+    nx/=normalLength;ny/=normalLength;
+    let tested=0,dark=0;
+    for(const t of [.2,.35,.5,.65,.8])for(const fraction of [.025,.05,.075,.1,.13]){
+      const x=Math.round(a.x+(b.x-a.x)*t+nx*Math.max(1,length*fraction));
+      const y=Math.round(a.y+(b.y-a.y)*t+ny*Math.max(1,length*fraction));
+      if(x<0||x>=width||y<0||y>=height)continue;
+      tested++;
+      if(gray[y*width+x]<=darkThreshold)dark++;
+    }
+    if(tested>=12){
+      visibleSides++;
+      if(dark/tested>=.55)framedSides++;
+    }
+  }
+  return visibleSides===4?framedSides===4:framedSides>=2;
+}
+
 function findInnerWhiteBox(width,height,threshold,allowClipped=false){
   visited.fill(0);
   let best=null,bestClipped=null;
@@ -148,7 +184,7 @@ function findInnerWhiteBox(width,height,threshold,allowClipped=false){
     const current=touchesEdge?bestClipped:best;
     if(!current||count>current.count){
       const quad=quadFromHull(convexHull(boundary,width));
-      if(quad){
+      if(quad&&hasDarkSquareFrame(quad,width,height,threshold)){
         const detection={count,quad,clipped:touchesEdge};
         if(touchesEdge)bestClipped=detection;
         else best=detection;
