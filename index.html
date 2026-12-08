@@ -279,10 +279,17 @@ function detect(now){
  try{
   AR.sampleContext.drawImage(AR.video,0,0,AR.width,AR.height);
   const pixels=AR.sampleContext.getImageData(0,0,AR.width,AR.height).data;
+  const filtered=new Uint8ClampedArray(pixels);
+  for(let i=0;i<filtered.length;i+=4){
+   const gray=filtered[i]*.299+filtered[i+1]*.587+filtered[i+2]*.114;
+   const value=((gray-128)*2.2+128)>150?255:0;
+   filtered[i]=filtered[i+1]=filtered[i+2]=value;
+   filtered[i+3]=255;
+  }
   AR.busy=true;AR.lastDetection=now;
   AR.worker.postMessage({
-   pixels:pixels.buffer,width:AR.width,height:AR.height,time:now,allowClipped:true
-  },[pixels.buffer])
+   pixels:pixels.buffer,filteredPixels:filtered.buffer,width:AR.width,height:AR.height,time:now,allowClipped:true
+  },[pixels.buffer,filtered.buffer])
  }catch(error){msg('Camera frame processing failed: '+(error.message||error));stopAR()}}
 function armFrame(){
  if(!AR)return;

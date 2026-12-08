@@ -36,3 +36,53 @@ test('detects enclosed white squares below one tenth of a percent of frame area'
 test('does not detect an unmarked uniform frame',()=>{
   assert.equal(detect().quad,null);
 });
+
+test('accepts scanner-filtered pixels and falls back to the raw frame',()=>{
+  const width=720,height=405,pixels=new Uint8ClampedArray(width*height*4);
+  const filtered=new Uint8ClampedArray(pixels.length);
+  for(let i=0;i<pixels.length;i+=4){
+    pixels[i]=pixels[i+1]=pixels[i+2]=180;
+    pixels[i+3]=255;
+    filtered[i]=filtered[i+1]=filtered[i+2]=0;
+    filtered[i+3]=255;
+  }
+  const left=Math.floor(width/2-40),top=Math.floor(height/2-40);
+  for(let y=top;y<top+80;y++)for(let x=left;x<left+80;x++){
+    const index=(y*width+x)*4;
+    for(let c=0;c<3;c++){
+      pixels[index+c]=x<left+10||x>=left+70||y<top+10||y>=top+70?10:245;
+      filtered[index+c]=pixels[index+c];
+    }
+  }
+  self.onmessage({data:{
+    pixels:pixels.buffer,filteredPixels:filtered.buffer,
+    width,height,time:1,allowClipped:true
+  }});
+  assert.ok(result.quad);
+  assert.equal(result.detectionMode,'scanner');
+});
+
+test('falls back to raw pixels when the scanner filter finds no marker',()=>{
+  const width=720,height=405,pixels=new Uint8ClampedArray(width*height*4);
+  for(let i=0;i<pixels.length;i+=4){
+    pixels[i]=pixels[i+1]=pixels[i+2]=180;
+    pixels[i+3]=255;
+  }
+  const left=Math.floor(width/2-40),top=Math.floor(height/2-40);
+  for(let y=top;y<top+80;y++)for(let x=left;x<left+80;x++){
+    const dark=x<left+10||x>=left+70||y<top+10||y>=top+70;
+    const index=(y*width+x)*4;
+    pixels[index]=pixels[index+1]=pixels[index+2]=dark?10:245;
+  }
+  const filtered=new Uint8ClampedArray(pixels.length);
+  for(let i=0;i<filtered.length;i+=4){
+    filtered[i]=filtered[i+1]=filtered[i+2]=0;
+    filtered[i+3]=255;
+  }
+  self.onmessage({data:{
+    pixels:pixels.buffer,filteredPixels:filtered.buffer,
+    width,height,time:1,allowClipped:true
+  }});
+  assert.ok(result.quad);
+  assert.equal(result.detectionMode,'raw');
+});

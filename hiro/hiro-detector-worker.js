@@ -32,6 +32,15 @@ function otsuThreshold(pixels){
   return Math.max(45,Math.min(210,threshold));
 }
 
+function scannerThreshold(pixels){
+  histogram.fill(0);
+  for(let i=0,p=0;i<pixels.length;i+=4,p++){
+    const value=pixels[i]===0?0:255;
+    gray[p]=value;
+  }
+  return 128;
+}
+
 function convexHull(indices,width){
   const points=indices.map(index=>({x:index%width,y:(index/width)|0}));
   points.sort((a,b)=>a.x-b.x||a.y-b.y);
@@ -150,13 +159,22 @@ function findInnerWhiteBox(width,height,threshold,allowClipped=false){
 }
 
 self.onmessage=event=>{
-  const {pixels,width,height,time,allowClipped=false}=event.data;
+  const {pixels,filteredPixels,width,height,time,allowClipped=false}=event.data;
   const start=performance.now();
   resizeBuffers(width*height);
-  const threshold=otsuThreshold(new Uint8ClampedArray(pixels));
-  const detection=findInnerWhiteBox(width,height,threshold,allowClipped);
+  let threshold,detected=null,detectionMode='raw';
+  if(filteredPixels){
+    threshold=scannerThreshold(new Uint8ClampedArray(filteredPixels));
+    detected=findInnerWhiteBox(width,height,threshold,allowClipped);
+    if(detected)detectionMode='scanner';
+  }
+  if(!detected){
+    threshold=otsuThreshold(new Uint8ClampedArray(pixels));
+    detected=findInnerWhiteBox(width,height,threshold,allowClipped);
+  }
   self.postMessage({
-    quad:detection?.quad||null,clipped:!!detection?.clipped,width,height,time,threshold,
+    quad:detected?.quad||null,clipped:!!detected?.clipped,width,height,time,threshold,
+    detectionMode:detected?detectionMode:'none',
     duration:Math.round(performance.now()-start)
   });
 };
