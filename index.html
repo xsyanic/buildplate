@@ -10,6 +10,9 @@ html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif;
 .bar{position:fixed;left:0;right:0;display:flex;gap:6px;justify-content:center;padding:8px;z-index:5}
 #top{top:0}
 #hot{bottom:0;padding-bottom:max(10px,env(safe-area-inset-bottom));overflow-x:auto;justify-content:safe center}
+#modebar{bottom:54px;bottom:calc(54px + env(safe-area-inset-bottom));justify-content:center}
+#modebar button{min-width:112px;display:flex;align-items:center;justify-content:center;gap:7px}
+#modebar img{width:26px;height:26px;image-rendering:pixelated;object-fit:contain}
 button{font:600 13px system-ui;border:2px solid #222;background:#8b8b8b;color:#fff;padding:8px 10px;border-radius:4px;box-shadow:inset -2px -2px #555,inset 2px 2px #c6c6c6;text-shadow:1px 1px #333;flex:none}
 button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7fd05f}
 .slot{width:44px;height:44px;padding:3px;display:flex;align-items:center;justify-content:center}
@@ -17,10 +20,11 @@ button.on{background:#3c8527;box-shadow:inset -2px -2px #1d5a12,inset 2px 2px #7
 #msg{position:fixed;top:56px;left:0;right:0;text-align:center;color:#fff;font:12px system-ui;text-shadow:1px 1px #000;z-index:6;pointer-events:none;padding:0 12px}
 #mk{position:fixed;z-index:9;left:50%;top:50%;transform:translate(-50%,-50%);background:#2b2b2b;color:#fff;border:3px solid #111;padding:12px;width:min(92vw,340px);display:none;font:13px system-ui;text-align:center}
 </style></head><body>
-<div id="top" class="bar"><button id="mode">Mode: Place</button><button id="ar">AR Camera</button><button id="mkb">Marker</button><button id="clr">Reset</button></div>
+<div id="top" class="bar"><button id="ar">AR Camera</button><button id="mkb">Settings</button><button id="clr">Reset</button></div>
 <div id="msg">Drag to orbit · pinch/scroll to zoom · tap to build</div>
+<div id="modebar" class="bar"><button id="mode"><img id="mode-icon" alt="" src="https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.21.4/assets/minecraft/textures/item/diamond_pickaxe.png"><span>Place</span></button></div>
 <div id="hot" class="bar"></div>
-<div id="mk"><b>Marker tracking</b>
+<div id="mk"><b>Settings</b>
 <div>Plate size <input id="sz" type="range" min="0.4" max="3" step="0.1" value="1"></div>
 <div>Smoothing <input id="sm" type="range" min="0" max="1" step="0.05" value="0.6"></div>
 <div>Detection frequency <input id="df" type="range" min="1" max="60" step="1" value="60"> <output id="dfv">60 checks/s</output></div>
@@ -51,10 +55,12 @@ function loadImg(name,cb){let i=0;(function n(){if(i>=SRC.length)return;const im
 function tint(im){const c=document.createElement('canvas');c.width=im.width;c.height=im.height;const g=c.getContext('2d');
  g.drawImage(im,0,0);g.globalCompositeOperation='multiply';g.fillStyle=TINT;g.fillRect(0,0,c.width,c.height);
  g.globalCompositeOperation='destination-in';g.drawImage(im,0,0);return c}
-function setTex(m,src){m.map=mkTex(src);m.needsUpdate=true;icons()}
+function setTex(m,src){const t=mkTex(src);m.map=t;if(m.emissiveMap!==undefined)m.emissiveMap=t;m.needsUpdate=true;icons()}
 const MC={};
 function fm(name,col,mode){const k=name+mode;if(MC[k])return MC[k];
- const m=new THREE.MeshBasicMaterial({map:fb(col),vertexColors:true,transparent:name=='glass'});MC[k]=m;
+ const m=name=='glowstone'
+  ?new THREE.MeshBasicMaterial({map:fb('#fffbd0'),color:0xffffff,toneMapped:false})
+  :new THREE.MeshBasicMaterial({map:fb(col),vertexColors:true,transparent:name=='glass'});MC[k]=m;
  if(mode=='side')loadImg('grass_block_side',im=>{setTex(m,im);
   loadImg('grass_block_side_overlay',ov=>{const c=document.createElement('canvas');c.width=im.width;c.height=im.height;
    const g=c.getContext('2d');g.drawImage(im,0,0);g.drawImage(tint(ov),0,0);setTex(m,c)})});
@@ -68,9 +74,12 @@ function faces(i){if(FS[i])return FS[i];const [n,c,top,bot]=B[i];let s,t,b;
 
 // ---- Scene / buildplate ----
 const R=new THREE.WebGLRenderer({antialias:true,alpha:true});R.setPixelRatio(Math.min(devicePixelRatio,2.5));R.domElement.id='gl';document.body.appendChild(R.domElement);
+R.toneMapping=THREE.ACESFilmicToneMapping;R.toneMappingExposure=1.12;
 const S=new THREE.Scene(),C=new THREE.PerspectiveCamera(50,1,.1,200);
 const N=16,H=16,plate=new THREE.Group(),holder=new THREE.Group();S.add(plate);
 const world=new Map(),key=(x,y,z)=>x+','+y+','+z;let dirty=true,mesh=null;
+const glowLights=new THREE.Group();plate.add(glowLights);
+S.add(new THREE.HemisphereLight(0xfff6d8,0x71828a,1.15));
 const rim=new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(N,H,N)),new THREE.LineBasicMaterial({color:0xffffff,transparent:true,opacity:.3}));rim.position.y=H/2;plate.add(rim);
 const cursor=new THREE.Mesh(new THREE.BoxGeometry(1.02,1.02,1.02),new THREE.MeshBasicMaterial({color:0xffffff,wireframe:true}));cursor.visible=false;plate.add(cursor);
 function put(x,y,z,i){if(x<-8||x>7||z<-8||z>7||y<0||y>=H||world.has(key(x,y,z)))return;world.set(key(x,y,z),i);dirty=true}
@@ -86,9 +95,11 @@ function relax(L,q){for(let h=0;h<q.length;h++){const[x,y,z]=q[h],l=L[ix(x,y,z)]
  for(const[dx,dy,dz]of NB){const a=x+dx,b=y+dy,c=z+dz;if(inb(a,b,c)&&!opq(a,b,c)&&L[ix(a,b,c)]<l-1){L[ix(a,b,c)]=l-1;q.push([a,b,c])}}}}
 function rebuild(){
  const Sk=new Uint8Array(4608),Bl=new Uint8Array(4608),q=[],q2=[];
+ glowLights.clear();
  for(let x=-8;x<8;x++)for(let z=-8;z<8;z++){let lit=1;for(let y=16;y>=-1;y--){if(opq(x,y,z))lit=0;if(lit){Sk[ix(x,y,z)]=15;q.push([x,y,z])}}}
  relax(Sk,q);
- world.forEach((i,k)=>{if(B[i][0]=='glowstone'){const[x,y,z]=k.split(',').map(Number);Bl[ix(x,y,z)]=15;q2.push([x,y,z])}});relax(Bl,q2);
+ world.forEach((i,k)=>{if(B[i][0]=='glowstone'){const[x,y,z]=k.split(',').map(Number);Bl[ix(x,y,z)]=15;q2.push([x,y,z]);
+  const light=new THREE.PointLight(0xfff1b0,42,7.5,1.7);light.position.set(x+.5,y+.5,z+.5);glowLights.add(light)}});relax(Bl,q2);
  const sk=(x,y,z)=>inb(x,y,z)?Sk[ix(x,y,z)]:15,bk=(x,y,z)=>inb(x,y,z)?Bl[ix(x,y,z)]:0,buf=new Map();
  const add=(x,y,z,i)=>{const fs=faces(i);for(let d=0;d<6;d++){const D=DIRS[d],cx=x+D[0],cy=y+D[1],cz=z+D[2],nb=blk(cx,cy,cz);
   if(nb>=0&&(nb!=GL||i==GL))continue;
@@ -129,7 +140,9 @@ function icons(){B.forEach((b,i)=>{const cv=hot.children[i];if(!cv)return;const 
 B.forEach((b,i)=>{const s=document.createElement('button');s.className='slot'+(i==sel?' on':'');const cv=document.createElement('canvas');cv.width=cv.height=34;s.appendChild(cv);hot.appendChild(s);
  s.onclick=()=>{sel=i;[...hot.children].forEach((c,j)=>c.classList.toggle('on',j==i));setMode(false)}});
 icons();
-function setMode(r){removeMode=r;$('mode').textContent='Mode: '+(r?'Remove':'Place')}
+function setMode(r){removeMode=r;
+ $('mode').querySelector('span').textContent=r?'Remove':'Place';
+ $('mode-icon').src='https://raw.githubusercontent.com/InventivetalentDev/minecraft-assets/1.21.4/assets/minecraft/textures/item/'+(r?'barrier':'diamond_pickaxe')+'.png'}
 $('mode').onclick=()=>setMode(!removeMode);$('clr').onclick=starter;
 
 // ---- Native camera and inner-box marker tracking ----
