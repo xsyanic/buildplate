@@ -94,7 +94,7 @@ function quadFromHull(hull){
 function findInnerWhiteBox(width,height,threshold,allowClipped=false){
   visited.fill(0);
   let best=null,bestClipped=null;
-  const minArea=Math.max(80,gray.length*.001);
+  const minArea=80;
 
   for(let start=0;start<gray.length;start++){
     if(visited[start])continue;
